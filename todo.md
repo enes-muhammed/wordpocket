@@ -1,4 +1,0 @@
-- cevaplara bağlı olarak çok gelişmiş ama basit bir dinamik aralıklı tekrar sistemi yap.
-- daha siyah, beyaz, gri ağırlıklı bir tema.
-- main window ui update
-- icons
