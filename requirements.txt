@@ -1,0 +1,15 @@
+# Wordpocket runtime requirements
+#
+# Core dependencies (required).
+PySide6>=6.6
+requests>=2.31
+pynput>=1.7
+pyperclip>=1.8
+langid>=1.1.6
+
+# Optional dependency: PDF export of the personal dictionary.
+# When these are missing the application still runs; the "Export PDF"
+# button is simply disabled.
+reportlab>=4.0
+arabic-reshaper>=3.0
+python-bidi>=0.4
