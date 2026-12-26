@@ -164,20 +164,27 @@ class WordEditDialog(QDialog):
 
 
 class DictionaryWindow(QWidget):
-    """Secondary interface for managing the personal dictionary."""
+    """Personal dictionary.
 
-    def __init__(self, app) -> None:
+    Shown as a standalone window by default, or embedded as a Dashboard page
+    (``embedded=True``) where the parent supplies the page header and the
+    window chrome is skipped.
+    """
+
+    def __init__(self, app, embedded: bool = False) -> None:
         super().__init__()
         self.app = app
+        self.embedded = embedded
         self.database = app.database
         self.language_manager = app.language_manager
         self.loc = app.localization_manager
         self.colors = app.theme_manager.colors
 
-        self.setWindowTitle(self.loc.get("DICTIONARY_TITLE"))
-        self.setWindowIcon(app.windowIcon())
-        self.resize(880, 600)
-        self.setStyleSheet(window_qss(self.colors))
+        if not embedded:
+            self.setWindowTitle(self.loc.get("DICTIONARY_TITLE"))
+            self.setWindowIcon(app.windowIcon())
+            self.resize(880, 600)
+            self.setStyleSheet(window_qss(self.colors))
 
         self._build_ui()
         self.reload()
@@ -185,16 +192,18 @@ class DictionaryWindow(QWidget):
     # -- construction ---------------------------------------------------- #
 
     def _build_ui(self) -> None:
+        margin = 0 if self.embedded else 18
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(18, 18, 18, 18)
+        layout.setContentsMargins(margin, margin, margin, margin)
         layout.setSpacing(14)
 
-        title = QLabel(self.loc.get("DICTIONARY_TITLE"))
-        font = title.font()
-        font.setPointSize(font.pointSize() + 5)
-        font.setBold(True)
-        title.setFont(font)
-        layout.addWidget(title)
+        if not self.embedded:
+            title = QLabel(self.loc.get("DICTIONARY_TITLE"))
+            font = title.font()
+            font.setPointSize(font.pointSize() + 5)
+            font.setBold(True)
+            title.setFont(font)
+            layout.addWidget(title)
 
         filters = QHBoxLayout()
         filters.setSpacing(8)

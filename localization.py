@@ -123,6 +123,8 @@ STRINGS: dict[str, dict[str, str]] = {
         "DUE_OVERDUE": "{days} gün gecikti",
         # -- Settings ------------------------------------------------------- #
         "SETTINGS_TITLE": "Ayarlar",
+        "SETTINGS_SUBTITLE": "Uygulama tercihlerini ve kısayolları buradan yönetin.",
+        "SETTINGS_FOOTER_HINT": "Yaptığınız değişiklikler kaydedildiğinde uygulanır.",
         "DISPLAY_THEME_TAB": "Görünüm",
         "SOURCE_LANGUAGES_TAB": "Kaynak Diller",
         "TARGET_LANGUAGES_TAB": "Hedef Diller",
@@ -153,7 +155,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "GLOBAL_SHORTCUT_INFO": "Başka bir uygulamada metni seçip bu kısayola bastığınızda seçili metin çevrilir.",
         "GLOBAL_SHORTCUT_LABEL": "Kısayol:",
         "GLOBAL_SHORTCUT_PLACEHOLDER": "Örn: Ctrl+Alt+T",
-        "GLOBAL_SHORTCUT_HELP": "Örnek biçim: Ctrl+Alt+T. Global kısayol pynput ile kayıtlıdır.",
+        "GLOBAL_SHORTCUT_HELP": "Örnek biçim: Ctrl+Alt+T. Kısayol arka planda global olarak kayıtlıdır.",
         "START_WITH_WINDOWS": "Windows ile birlikte başlat",
         "RESTORE_CLIPBOARD": "Seçili metni alırken panoyu koru",
         "HELP_GROUP": "Yardım ve Kılavuz",
@@ -180,6 +182,40 @@ STRINGS: dict[str, dict[str, str]] = {
         "GLOBAL_TRANSLATE_FAILED": "Seçili metin alınamadı. Metni elle girebilirsiniz.",
         # -- Single instance ------------------------------------------------ #
         "ALREADY_RUNNING": "Wordpocket zaten çalışıyor.",
+        # -- Dashboard ------------------------------------------------------ #
+        "DASHBOARD_TOOLTIP": "Panel",
+        "DASHBOARD_TITLE": "Wordpocket Paneli",
+        "DASHBOARD_TAGLINE": "Öğrenme ve çeviri merkezi",
+        "NAV_MENU": "MENÜ",
+        "NAV_SYSTEM": "SİSTEM",
+        "NAV_OVERVIEW": "Genel Bakış",
+        "NAV_DICTIONARY": "Sözlük",
+        "NAV_LEARNING": "Kelime Çalışmaları",
+        "NAV_SETTINGS": "Ayarlar",
+        "DICTIONARY_PAGE_SUBTITLE": "Kaydettiğiniz kelimeleri görüntüleyin, düzenleyin ve yönetin.",
+        # -- Overview page -------------------------------------------------- #
+        "OVERVIEW_TITLE": "Genel Bakış",
+        "OVERVIEW_SUBTITLE": "Öğrenme ilerlemeniz ve çeviri kullanımınız tek bakışta.",
+        "OVERVIEW_PROGRESS_TITLE": "Öğrenme İlerlemesi",
+        "OVERVIEW_STATS_TITLE": "Kelime İstatistikleri",
+        "OVERVIEW_USAGE_TITLE": "Çeviri Kullanımı",
+        "OVERVIEW_EMPTY": "Henüz veri yok. Çeviri yapın ve kelime kaydedin; istatistikleriniz burada görünecek.",
+        "OVERVIEW_PROGRESS_CAPTION": "{mastered} / {total} kelime öğrenildi",
+        "OVERVIEW_PROGRESS_EMPTY": "İlerlemeyi görmek için önce kelime kaydedin.",
+        "OVERVIEW_PAIR_LABEL": "Aktif dil çifti",
+        "OVERVIEW_PAIRS_USED": "Kullanılan dil çifti",
+        "OVERVIEW_CACHE_LABEL": "Çeviri önbelleği",
+        "OVERVIEW_NEVER": "—",
+        "PERCENT": "%{value}",
+        # -- Learning page -------------------------------------------------- #
+        "LEARNING_PANEL_TITLE": "Kelime Çalışmaları",
+        "LEARNING_PANEL_SUBTITLE": "Tekrar zamanı gelen kelimeleri çalışarak kalıcı öğrenin.",
+        "LEARNING_PAIR_LABEL": "Dil çifti",
+        "LEARNING_DUE_CARD": "Tekrar edilecek",
+        "LEARNING_START_SESSION": "Oturumu Başlat",
+        "LEARNING_NO_DUE": "Şu an tekrar edilecek kelime yok. Yeni kelimeler ekleyerek liste oluşturabilirsiniz.",
+        "LEARNING_SESSION_HINT": "Tekrar zamanı gelen kelimelerle kısa bir çalışma oturumu başlatır.",
+        "LEARNING_TOTAL_CARD": "Bu çiftte toplam",
     }
 }
 

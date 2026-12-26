@@ -300,6 +300,20 @@ _DARK_COLORS = {
     "warning": "#FF9800",
     "danger": "#E53935",
     "muted": "#8a8a8a",
+    # -- Dashboard / modern design tokens ------------------------------- #
+    "button_dashboard": "#5F73FF",
+    "button_dashboard_hover": "#7f8fff",
+    "button_dashboard_pressed": "#3c54ff",
+    "sidebar_bg": "#1F2029",
+    "sidebar_text": "#C7C9D4",
+    "sidebar_hover": "#2A2B37",
+    "sidebar_selected": "#4B6FFF",
+    "sidebar_selected_text": "#FFFFFF",
+    "card_bg": "#3a3a44",
+    "track": "#4a4a55",
+    "divider": "#3f3f4a",
+    "accent": "#4B6FFF",
+    "accent_soft": "#2b3352",
 }
 
 _LIGHT_COLORS = {
@@ -345,6 +359,20 @@ _LIGHT_COLORS = {
     "warning": "#EF6C00",
     "danger": "#C62828",
     "muted": "#777777",
+    # -- Dashboard / modern design tokens ------------------------------- #
+    "button_dashboard": "#5F73FF",
+    "button_dashboard_hover": "#5264e6",
+    "button_dashboard_pressed": "#8995ff",
+    "sidebar_bg": "#FFFFFF",
+    "sidebar_text": "#4B4F63",
+    "sidebar_hover": "#EEF1FB",
+    "sidebar_selected": "#4B6FFF",
+    "sidebar_selected_text": "#FFFFFF",
+    "card_bg": "#FFFFFF",
+    "track": "#E2E6F2",
+    "divider": "#E6E9F2",
+    "accent": "#4B6FFF",
+    "accent_soft": "#EAF0FF",
 }
 
 # The first-run wizard intentionally keeps a dark look in both themes.

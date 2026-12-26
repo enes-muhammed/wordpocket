@@ -35,12 +35,11 @@ from PySide6.QtWidgets import (
 
 from core import APP_NAME, IS_WINDOWS_11, TEXT_DELAY
 from database import ORIGIN_AUTO
-from dictionary import DictionaryWindow
-from learning import ReviewWindow
 from localization import LocalizationManager
 from core import LanguageManager, PathManager, ThemeManager
 from database import Database
-from settings import FirstRunWizard, PreferencesWindow, SettingsManager
+from dashboard import DashboardWindow
+from settings import FirstRunWizard, SettingsManager
 from translator import TranslationService
 from ui_components import get_app_icon
 
@@ -365,15 +364,14 @@ class DictionaryApp(QWidget):
         self.setGeometry(1210, 100, 300, 120)
         self.setWindowIcon(get_app_icon(self.path_manager.icons_dir))
         self.always_on_top = False
-        self._radius = 7 if IS_WINDOWS_11 else 0
+        self._radius = 6 if IS_WINDOWS_11 else 0
         self._pre_pin_geometry = None
         self._drag_offset = None
 
         self.current_source_lang = self.settings_manager.get("current_source_lang", "ENG")
         self.current_target_lang = self.settings_manager.get("current_target_lang", "TUR")
 
-        self.dictionary_window: DictionaryWindow | None = None
-        self.learning_window: ReviewWindow | None = None
+        self.dashboard_window: DashboardWindow | None = None
 
         self.translation_timer = QTimer(self)
         self.translation_timer.setSingleShot(True)
@@ -404,7 +402,7 @@ class DictionaryApp(QWidget):
         )
 
         rect = self.rect().adjusted(1, 1, -1, -1)
-        radius = 12 if self.always_on_top else self._radius
+        radius = 6 if self.always_on_top else self._radius
 
         path = QPainterPath()
         path.addRoundedRect(rect, radius, radius)
@@ -467,31 +465,29 @@ class DictionaryApp(QWidget):
         button_row = QHBoxLayout()
         button_row.setSpacing(6)
 
-        self.save_button = self._action_button("💾", "button_save",
-                                               self.localization_manager.get("SAVE_TOOLTIP"))
-        self.save_button.clicked.connect(self.save_to_dictionary)
-
-        self.table_button = self._action_button("📄", "button_table",
-                                                self.localization_manager.get("DICTIONARY_TOOLTIP"))
-        self.table_button.clicked.connect(self.open_dictionary)
-
-        self.learning_button = self._action_button("🎓", "button_table",
-                                                   self.localization_manager.get("LEARNING_TOOLTIP"))
-        self.learning_button.clicked.connect(self.open_learning)
-
-        self.settings_button = self._action_button("⚙", "button_settings",
-                                                   self.localization_manager.get("SETTINGS_TOOLTIP"))
-        self.settings_button.clicked.connect(self.open_settings)
-
         self.pin_button = self._action_button("📌", "button_pin",
                                               self.localization_manager.get("PIN_TOOLTIP"))
         self.pin_button.clicked.connect(self.toggle_pin)
 
-        button_row.addWidget(self.save_button)
-        button_row.addWidget(self.table_button)
-        button_row.addWidget(self.learning_button)
-        button_row.addWidget(self.settings_button)
+        self.dashboard_button = self._action_button(
+            "📊", "button_dashboard",
+            self.localization_manager.get("DASHBOARD_TOOLTIP"))
+        self.dashboard_button.clicked.connect(
+            lambda: self.open_dashboard("overview"))
+
+        self.save_button = self._action_button("💾", "button_save",
+                                               self.localization_manager.get("SAVE_TOOLTIP"))
+        self.save_button.clicked.connect(self.save_to_dictionary)
+
+        self.settings_button = self._action_button("⚙", "button_settings",
+                                                   self.localization_manager.get("SETTINGS_TOOLTIP"))
+        self.settings_button.clicked.connect(
+            lambda: self.open_dashboard("settings"))
+
         button_row.addWidget(self.pin_button)
+        button_row.addWidget(self.dashboard_button)
+        button_row.addWidget(self.save_button)
+        button_row.addWidget(self.settings_button)
         button_row.addStretch()
 
         main_layout.addLayout(source_row)
@@ -655,8 +651,14 @@ class DictionaryApp(QWidget):
             self.word_entry.clear()
             self.translation_entry.clear()
             self.word_entry.setFocus()
-        elif self.dictionary_window and self.dictionary_window.isVisible():
-            self.dictionary_window.reload()
+        self._refresh_dashboard_dictionary()
+
+    def _refresh_dashboard_dictionary(self) -> None:
+        if self.dashboard_window is None:
+            return
+        page = getattr(self.dashboard_window, "dictionary_page", None)
+        if page is not None:
+            page.reload()
 
     # ------------------------------------------------------------------ #
     # Language menus
@@ -667,9 +669,10 @@ class DictionaryApp(QWidget):
         c = self.theme_manager.colors
         menu.setStyleSheet(f"""
             QMenu {{ background-color: {c['menu_bg']}; color: {c['text']};
-                     border: 1px solid {c['border']}; }}
-            QMenu::item {{ padding: 5px 10px; }}
-            QMenu::item:selected {{ background-color: {c['menu_item_hover']}; }}
+                     border: 1px solid {c['border']};
+                      border-radius: 4px; }}
+            QMenu::item {{ padding: 5px 10px;  border-radius: 4px; }}
+            QMenu::item:selected {{ background-color: {c['menu_item_hover']}; border-radius: 4px;}}
         """)
         for lang_key in favorites:
             if self.language_manager.exists(lang_key):
@@ -829,29 +832,28 @@ class DictionaryApp(QWidget):
         return super().eventFilter(obj, event)
 
     # ------------------------------------------------------------------ #
-    # Secondary windows
+    # Dashboard
     # ------------------------------------------------------------------ #
 
+    def open_dashboard(self, page: str = "overview") -> None:
+        if self.dashboard_window is None:
+            self.dashboard_window = DashboardWindow(self)
+        self.dashboard_window.show_page(page)
+        self.dashboard_window.show()
+        self.dashboard_window.raise_()
+        self.dashboard_window.activateWindow()
+
     def open_dictionary(self) -> None:
-        if self.dictionary_window is None:
-            self.dictionary_window = DictionaryWindow(self)
-        self.dictionary_window.reload()
-        self.dictionary_window.show()
-        self.dictionary_window.raise_()
-        self.dictionary_window.activateWindow()
+        self.open_dashboard("dictionary")
 
     def open_learning(self) -> None:
-        window = ReviewWindow(
-            self, self.database, self.language_manager, self.localization_manager,
-            self.theme_manager.colors, self.current_source_lang, self.current_target_lang,
-        )
-        window.exec()
+        self.open_dashboard("learning")
 
     def open_settings(self) -> None:
-        dialog = PreferencesWindow(self)
-        if dialog.exec() != PreferencesWindow.Accepted:
-            return
-        settings = dialog.result_settings()
+        self.open_dashboard("settings")
+
+    def apply_settings(self, settings: dict) -> None:
+        """Persist and apply the settings emitted by the Dashboard."""
         self.settings_manager.update(settings)
         self.localization_manager.set_language(settings["display_language"])
         self.theme_manager.set_theme_mode(settings["theme_mode"])
@@ -869,6 +871,17 @@ class DictionaryApp(QWidget):
         self.refresh_language_buttons()
         self.setup_shortcuts()
         self._restart_global_shortcut()
+        # Rebuild the Dashboard so every page reflects the new theme/language.
+        self._rebuild_dashboard()
+
+    def _rebuild_dashboard(self, page: str = "settings") -> None:
+        if self.dashboard_window is None:
+            return
+        old = self.dashboard_window
+        self.dashboard_window = None
+        old.hide()
+        old.deleteLater()
+        self.open_dashboard(page)
 
     def show_first_run_wizard(self) -> None:
         wizard = FirstRunWizard(self)
@@ -891,11 +904,10 @@ class DictionaryApp(QWidget):
         self.translation_entry.setStyleSheet(self._input_style("translation_border"))
         self.source_lang_button.setStyleSheet(self._language_button_style(True))
         self.target_lang_button.setStyleSheet(self._language_button_style(False))
-        for button, key in ((self.save_button, "button_save"),
-                            (self.table_button, "button_table"),
-                            (self.learning_button, "button_table"),
-                            (self.settings_button, "button_settings"),
-                            (self.pin_button, "button_pin")):
+        for button, key in ((self.pin_button, "button_pin"),
+                            (self.dashboard_button, "button_dashboard"),
+                            (self.save_button, "button_save"),
+                            (self.settings_button, "button_settings")):
             button.setStyleSheet(self._action_button_style(key))
         self.update_ui_texts()
 
@@ -903,12 +915,11 @@ class DictionaryApp(QWidget):
         loc = self.localization_manager
         self.word_entry.setPlaceholderText(loc.get("WORD_PLACEHOLDER"))
         self.translation_entry.setPlaceholderText(loc.get("TRANSLATION_PLACEHOLDER"))
-        self.save_button.setToolTip(loc.get("SAVE_TOOLTIP"))
-        self.table_button.setToolTip(loc.get("DICTIONARY_TOOLTIP"))
-        self.learning_button.setToolTip(loc.get("LEARNING_TOOLTIP"))
-        self.settings_button.setToolTip(loc.get("SETTINGS_TOOLTIP"))
         self.pin_button.setToolTip(loc.get("UNPIN_TOOLTIP") if self.always_on_top
                                    else loc.get("PIN_TOOLTIP"))
+        self.dashboard_button.setToolTip(loc.get("DASHBOARD_TOOLTIP"))
+        self.save_button.setToolTip(loc.get("SAVE_TOOLTIP"))
+        self.settings_button.setToolTip(loc.get("SETTINGS_TOOLTIP"))
         self.tray.refresh_texts()
 
     def refresh_language_buttons(self) -> None:
@@ -972,8 +983,8 @@ class DictionaryApp(QWidget):
     def quit_app(self) -> None:
         self.global_shortcuts.cleanup()
         self.translation_service.shutdown()
-        if self.dictionary_window:
-            self.dictionary_window.close()
+        if self.dashboard_window is not None:
+            self.dashboard_window.close()
         self.tray.hide()
         self.database.close()
         QApplication.quit()

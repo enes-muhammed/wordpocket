@@ -2,15 +2,12 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import Qt, QUrl
+from PySide6.QtCore import Qt, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
-    QAbstractItemView,
     QButtonGroup,
     QCheckBox,
     QComboBox,
-    QDialog,
-    QDialogButtonBox,
     QFormLayout,
     QGroupBox,
     QHBoxLayout,
@@ -32,10 +29,10 @@ from core import HELP_URL
 from localization import DEFAULT_LANGUAGE
 from ui_components import (
     HintLabel,
+    PageHeader,
     SideDragListWidget,
     make_button,
     warn,
-    window_qss,
 )
 
 DEFAULT_SETTINGS: dict = {
@@ -85,24 +82,22 @@ class SettingsManager:
 
 
 # --------------------------------------------------------------------------- #
-# Preferences window
+# Settings panel (embedded in the Dashboard)
 # --------------------------------------------------------------------------- #
 
-class PreferencesWindow(QDialog):
-    """Redesigned settings dialog."""
+class SettingsPanel(QWidget):
+    """All application settings, designed to be embedded in the Dashboard."""
 
-    def __init__(self, app) -> None:
-        super().__init__(app)
+    settings_saved = Signal(dict)
+
+    def __init__(self, app, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
         self.app = app
         self.settings = app.settings_manager
         self.language_manager = app.language_manager
         self.localization = app.localization_manager
         self.theme_manager = app.theme_manager
         self.colors = self.theme_manager.colors
-
-        self.setWindowTitle(self.localization.get("SETTINGS_TITLE"))
-        self.setMinimumSize(680, 640)
-        self.setStyleSheet(window_qss(self.colors))
 
         self._source_checked = SideDragListWidget()
         self._target_checked = SideDragListWidget()
@@ -115,8 +110,14 @@ class PreferencesWindow(QDialog):
 
     def _build_ui(self) -> None:
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(18, 18, 18, 18)
-        layout.setSpacing(14)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(16)
+
+        self.header = PageHeader(
+            self.localization.get("SETTINGS_TITLE"),
+            self.localization.get("SETTINGS_SUBTITLE"),
+        )
+        layout.addWidget(self.header)
 
         tabs = QTabWidget()
         tabs.addTab(self._build_display_tab(), self.localization.get("DISPLAY_THEME_TAB"))
@@ -140,14 +141,20 @@ class PreferencesWindow(QDialog):
         )
         tabs.addTab(self._build_shortcuts_tab(), self.localization.get("SHORTCUTS_TAB"))
         tabs.addTab(self._build_help_tab(), self.localization.get("HELP_TAB"))
-        layout.addWidget(tabs)
+        layout.addWidget(tabs, 1)
 
-        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
-        buttons.button(QDialogButtonBox.Ok).setText(self.localization.get("SAVE"))
-        buttons.button(QDialogButtonBox.Cancel).setText(self.localization.get("CANCEL"))
-        buttons.accepted.connect(self.accept)
-        buttons.rejected.connect(self.reject)
-        layout.addWidget(buttons)
+        footer = QHBoxLayout()
+        footer.setSpacing(12)
+        footer.addWidget(
+            HintLabel(self.localization.get("SETTINGS_FOOTER_HINT"), self.colors), 1
+        )
+        save_button = QPushButton(self.localization.get("SAVE"))
+        save_button.setObjectName("PrimaryAction")
+        save_button.setCursor(Qt.PointingHandCursor)
+        save_button.setMinimumHeight(36)
+        save_button.clicked.connect(self._save)
+        footer.addWidget(save_button)
+        layout.addLayout(footer)
 
     def _build_display_tab(self) -> QWidget:
         tab = QWidget()
@@ -364,13 +371,13 @@ class PreferencesWindow(QDialog):
 
     # -- result ---------------------------------------------------------- #
 
-    def accept(self) -> None:
+    def _save(self) -> None:
         settings = self.result_settings()
         if not settings["source_favorite_languages"] or not settings["target_favorite_languages"]:
             warn(self, self.localization.get("WARNING"),
                  self.localization.get("SELECT_LANGUAGES_WARNING"))
             return
-        super().accept()
+        self.settings_saved.emit(settings)
 
     def result_settings(self) -> dict:
         source_favorites = self._checked(self._source_checked)
