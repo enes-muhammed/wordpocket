@@ -82,9 +82,6 @@ class ShortcutManager:
         action = QAction(self.app)
         action.setShortcut(QKeySequence(shortcut))
         action.setShortcutContext(Qt.ApplicationShortcut)
-        # QAction.triggered emits a bool; swallow it so callbacks that take an
-        # optional first argument (e.g. the captured language key) are not
-        # called with ``checked=False`` instead of their real argument.
         action.triggered.connect(lambda _checked=False, cb=callback: cb())
         self.app.addAction(action)
         self._actions.append(action)
@@ -157,23 +154,15 @@ def _to_pynput(combo: str) -> str:
 
 
 class GlobalShortcutManager(QObject):
-    """Captures the selected text of any application via a configurable hotkey.
-
-    The hotkey callback only signals the GUI thread; the clipboard work then
-    runs there in short, timer-driven steps, so the interface never freezes and
-    the source application keeps its focus (and its selection) until the text
-    has been copied. A unique marker is written first so an unsuccessful copy
-    can be detected, and the clipboard is snapshotted so it can be restored
-    afterwards.
-    """
+    """Captures the selected text of any application via a configurable hotkey."""
 
     triggered = Signal()
 
-    _INITIAL_DELAY_MS = 90    # let the user release the hotkey modifiers
+    _INITIAL_DELAY_MS = 90
     _POLL_INTERVAL_MS = 55
-    _MAX_POLLS = 14           # ~770 ms worst case
-    _RESTORE_DELAY_MS = 150
-    _DEBOUNCE_S = 0.4         # ignore duplicate hotkey events
+    _MAX_POLLS = 14
+    _RESTORE_DELAY_MS = 120
+    _DEBOUNCE_S = 0.4
 
     def __init__(self, app: "DictionaryApp") -> None:
         super().__init__(app)
@@ -183,12 +172,13 @@ class GlobalShortcutManager(QObject):
         self._controller = None
         self._saved_mime = None
         self._saved_text = ""
+        self._had_clipboard_data = False
         self._produced = None
         self._sentinel = None
         self._attempts = 0
         self._busy = False
         self._last_trigger = 0.0
-        self.triggered.connect(self._capture_selection)  # queued to the GUI thread
+        self.triggered.connect(self._capture_selection)
 
     def start(self, shortcut: str) -> None:
         if not self.available or not shortcut:
@@ -211,8 +201,6 @@ class GlobalShortcutManager(QObject):
                 pass
             self.listener = None
 
-    # -- clipboard handling (runs on the GUI thread) ---------------------- #
-
     def _capture_selection(self) -> None:
         if self._busy or not self.available:
             return
@@ -222,18 +210,15 @@ class GlobalShortcutManager(QObject):
         self._last_trigger = now
         self._busy = True
 
-        # 1. Snapshot the clipboard (all formats) so it can be restored later.
+        # Panonun anlık yedeğini al
         self._snapshot_clipboard()
 
-        # 2. Write a unique marker so a failed copy can be told apart from a
-        #    real (possibly empty) selection.
         self._sentinel = f"__wordpocket_sel_{uuid.uuid4().hex}__"
         try:
             pyperclip.copy(self._sentinel)
         except Exception as exc:
             print(f"[SHORTCUT] Clipboard unavailable: {exc}")
 
-        # 3. Simulate Ctrl+C after a short, non-blocking delay.
         QTimer.singleShot(self._INITIAL_DELAY_MS, self._send_copy)
 
     def _ensure_controller(self):
@@ -244,9 +229,6 @@ class GlobalShortcutManager(QObject):
     def _send_copy(self) -> None:
         try:
             controller = self._ensure_controller()
-            # The hotkey modifiers may still be logically held; release them so
-            # the target application receives a clean Ctrl+C (and not, for
-            # example, Ctrl+Alt+C).
             for key in (
                 keyboard.Key.alt, keyboard.Key.alt_l, keyboard.Key.alt_r,
                 keyboard.Key.shift, keyboard.Key.shift_l, keyboard.Key.shift_r,
@@ -289,64 +271,63 @@ class GlobalShortcutManager(QObject):
 
     def _finish(self, text: str) -> None:
         text = (text or "").strip()
-        # Remember exactly what our capture left on the clipboard so the
-        # restoration step can detect (and avoid clobbering) newer content.
         self._produced = self._read_text()
 
         if text:
             self.app.show_and_translate(text)
             self.app.flash_status()
         else:
-            # Could not capture a selection: behave gracefully.
             self.app.show_main_window()
             self.app.word_entry.setFocus()
             self.app.flash_status(
                 self.app.localization_manager.get("GLOBAL_TRANSLATE_FAILED"))
 
-        if self.app.settings_manager.get("restore_clipboard", True):
-            QTimer.singleShot(self._RESTORE_DELAY_MS, self._restore_clipboard)
-        else:
-            self._busy = False
+        # Seçilen metnin panoda kalmaması için panoyu orijinal haline döndür
+        QTimer.singleShot(self._RESTORE_DELAY_MS, self._restore_clipboard)
 
     def _snapshot_clipboard(self) -> None:
         self._saved_mime = None
         self._saved_text = ""
+        self._had_clipboard_data = False
         clipboard = QGuiApplication.clipboard()
         if clipboard is None:
             return
-        try:
-            self._saved_text = clipboard.text()
-        except Exception:
-            self._saved_text = ""
+
         mime = clipboard.mimeData()
-        if mime is None:
-            return
-        snapshot = QMimeData()
-        for fmt in mime.formats():
-            try:  # copy every format eagerly into our own detached container
-                snapshot.setData(fmt, mime.data(fmt))
+        if mime is not None and mime.formats():
+            self._had_clipboard_data = True
+            try:
+                self._saved_text = clipboard.text()
             except Exception:
-                pass
-        self._saved_mime = snapshot
+                self._saved_text = ""
+            snapshot = QMimeData()
+            for fmt in mime.formats():
+                try:
+                    snapshot.setData(fmt, mime.data(fmt))
+                except Exception:
+                    pass
+            self._saved_mime = snapshot
 
     def _restore_clipboard(self) -> None:
         try:
             current = pyperclip.paste()
         except Exception:
             current = None
-        # Restore only while the clipboard still holds what our capture left
-        # there, so newer user/third-party content is never overwritten.
-        if current is None or current == self._produced:
+
+        if current is None or current == self._produced or current == self._sentinel:
             clipboard = QGuiApplication.clipboard()
-            if (clipboard is not None and self._saved_mime is not None
-                    and self._saved_mime.formats()):
-                clipboard.setMimeData(self._saved_mime)
-                self._saved_mime = None
+            if clipboard is not None:
+                if self._had_clipboard_data and self._saved_mime is not None and self._saved_mime.formats():
+                    clipboard.setMimeData(self._saved_mime)
+                else:
+                    clipboard.clear()
             else:
                 try:
-                    pyperclip.copy(self._saved_text or "")
+                    pyperclip.copy(self._saved_text if self._had_clipboard_data else "")
                 except Exception:
                     pass
+
+        self._saved_mime = None
         self._busy = False
 
     def cleanup(self) -> None:
@@ -359,7 +340,6 @@ class DictionaryApp(QWidget):
     def __init__(self) -> None:
         super().__init__()
         
-        # Native window oluşturulmadan önce etkinleştir.
         self.setAttribute(
             Qt.WidgetAttribute.WA_TranslucentBackground,
             True
@@ -399,8 +379,6 @@ class DictionaryApp(QWidget):
         self.translation_timer.setSingleShot(True)
         self.translation_timer.timeout.connect(self.translate_word)
 
-        # Long-press on the source language button triggers auto-detection
-        # (preserved behaviour from the original application).
         self.source_press_timer = QTimer(self)
         self.source_press_timer.setSingleShot(True)
         self.source_press_timer.timeout.connect(self.auto_detect_and_translate)
@@ -417,7 +395,6 @@ class DictionaryApp(QWidget):
 
         if not self.settings_manager.get("first_run_completed", False):
             QTimer.singleShot(150, self.show_first_run_wizard)
-                
 
     def paintEvent(self, event) -> None:
         painter = QPainter(self)
@@ -427,26 +404,15 @@ class DictionaryApp(QWidget):
         )
 
         rect = self.rect().adjusted(1, 1, -1, -1)
-
         radius = 12 if self.always_on_top else self._radius
 
         path = QPainterPath()
-        path.addRoundedRect(
-            rect,
-            radius,
-            radius
-        )
+        path.addRoundedRect(rect, radius, radius)
 
-        background = QColor(
-            self.theme_manager.colors["background"]
-        )
-
+        background = QColor(self.theme_manager.colors["background"])
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(background)
         painter.drawPath(path)
-        # ------------------------------------------------------------------ #
-        # Main window UI (design preserved)
-        # ------------------------------------------------------------------ #
 
     def _build_ui(self) -> None:
         outer_layout = QVBoxLayout(self)
@@ -537,7 +503,6 @@ class DictionaryApp(QWidget):
             background-color: transparent;
             border: none;
         """)
-
         self.update()
 
     def _input_style(self, border_key: str) -> str:
@@ -559,7 +524,6 @@ class DictionaryApp(QWidget):
         button.setFixedSize(52, 44)
         button.setStyleSheet(self._language_button_style(is_source))
         if is_source:
-            # Short press opens the menu, long press auto-detects the language.
             button.pressed.connect(self._on_source_pressed)
             button.released.connect(self._on_source_released)
         else:
@@ -641,7 +605,6 @@ class DictionaryApp(QWidget):
         )
 
     def _on_translation_finished(self, result) -> None:
-        # Ignore stale results (input or language changed meanwhile).
         if result.source_text.strip() != self.word_entry.text().strip():
             return
         if (result.source_lang != self.current_source_lang
@@ -655,17 +618,25 @@ class DictionaryApp(QWidget):
         else:
             self.translation_entry.setText(self.localization_manager.get("TRANSLATION_NOT_FOUND"))
 
-    def auto_detect_and_translate(self) -> None:
-        text = self.word_entry.text().strip()
+    def detect_language(self, text: str) -> bool:
+        """Algılanan dil favorilerde varsa kaynak dili günceller."""
         if not text or not self.language_manager.detection_available:
-            return
+            return False
         favorites = self.settings_manager.get("source_favorite_languages", [])
         detected = self.language_manager.detect(text, favorites)
-        if detected and detected != self.current_source_lang and detected in favorites:
+        if detected and detected in favorites and detected != self.current_source_lang:
             self.current_source_lang = detected
             self.source_lang_button.setText(detected)
             self.settings_manager.set("current_source_lang", detected)
-            self.translate_word()
+            return True
+        return False
+
+    def auto_detect_and_translate(self) -> None:
+        text = self.word_entry.text().strip()
+        if not text:
+            return
+        self.detect_language(text)
+        self.translate_word()
 
     def save_to_dictionary(self) -> None:
         word_text = self.word_entry.text().strip()
@@ -756,7 +727,6 @@ class DictionaryApp(QWidget):
         self.hide()
         self.always_on_top = True
 
-        # Önce pencere bayraklarını ayarla.
         self.setWindowFlags(
             Qt.Window
             | Qt.FramelessWindowHint
@@ -764,7 +734,6 @@ class DictionaryApp(QWidget):
         )
 
         self.setAutoFillBackground(False)
-
         self._apply_content_style()
 
         self.pin_button.setText("📍")
@@ -792,11 +761,9 @@ class DictionaryApp(QWidget):
         self.hide()
         self.always_on_top = False
 
-        # Önce pencere bayraklarını normale döndür.
         self.setWindowFlags(Qt.Window)
 
         self.setAutoFillBackground(True)
-
         self._apply_content_style()
 
         self.pin_button.setText("📌")
@@ -835,7 +802,6 @@ class DictionaryApp(QWidget):
 
     def eventFilter(self, obj, event) -> bool:
         if obj is self.content_widget and self.always_on_top:
-
             if (
                 event.type() == QEvent.MouseButtonPress
                 and event.button() == Qt.LeftButton
@@ -861,6 +827,7 @@ class DictionaryApp(QWidget):
                 return True
 
         return super().eventFilter(obj, event)
+
     # ------------------------------------------------------------------ #
     # Secondary windows
     # ------------------------------------------------------------------ #
@@ -973,18 +940,32 @@ class DictionaryApp(QWidget):
         self.raise_()
         self.activateWindow()
 
-    def show_and_translate(self, text: str) -> None:
+    def bring_to_front(self) -> None:
+        """Pencereyi pin modunu değiştirmeden en öne getirir ve odaklar."""
         if not self.isVisible():
-            self.show_main_window()
+            self.showNormal()
+        else:
+            if self.isMinimized():
+                self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
+    def show_and_translate(self, text: str) -> None:
+        self.bring_to_front()
+
+        # Otomatik dil tespiti yap (favorilerle eşleşirse dili günceller)
+        self.detect_language(text)
+
         self.word_entry.setText(text)
         self.word_entry.setFocus()
+        self.word_entry.selectAll()
         self.translate_word()
 
     def flash_status(self, message: str | None = None) -> None:
         if message:
             self.translation_entry.setText(message)
 
-    def closeEvent(self, event) -> None:  # noqa: N802 (Qt naming)
+    def closeEvent(self, event) -> None:
         event.ignore()
         self.hide()
 
