@@ -11,7 +11,7 @@ import json
 import os
 import sqlite3
 import threading
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 # Stable internal identifiers for learning status.
 STATUS_NEW = "new"
@@ -31,6 +31,18 @@ def utcnow() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def local_day_bounds(day=None) -> tuple[str, str]:
+    """UTC instants bounding a local calendar day, including DST changes."""
+    day = day or datetime.now().date()
+    start = datetime.combine(day, datetime.min.time()).astimezone()
+    end = datetime.combine(day + timedelta(days=1), datetime.min.time()).astimezone()
+    return start.astimezone(timezone.utc).isoformat(), end.astimezone(timezone.utc).isoformat()
+
+
+def today_cutoff() -> str:
+    return (datetime.fromisoformat(local_day_bounds()[1]) - timedelta(milliseconds=1)).isoformat()
+
+
 def normalize(text: str) -> str:
     """Normalise a word/meaning for duplicate detection."""
     return " ".join(str(text).strip().split()).casefold()
@@ -45,6 +57,45 @@ class Database:
         self._write_lock = threading.RLock()
         self._conn().executescript(_SCHEMA)
         self._conn().commit()
+        self._migrate_review_activity()
+        self._migrate_added_days()
+
+    def _migrate_added_days(self) -> None:
+        if self._meta_get("added_days_v1") == "1":
+            return
+        conn = self._conn()
+        with self._write_lock, conn:
+            conn.execute("INSERT OR IGNORE INTO added_days(day) "
+                         "SELECT DISTINCT date(created_at,'localtime') FROM words "
+                         "WHERE date(created_at,'localtime') IS NOT NULL")
+            conn.execute("INSERT OR REPLACE INTO schema_meta(key,value) VALUES('added_days_v1','1')")
+
+    def _migrate_review_activity(self) -> None:
+        if self._meta_get("review_activity_v1") == "1":
+            return
+        conn = self._conn()
+        with self._write_lock, conn:
+            conn.execute("INSERT OR IGNORE INTO progress(word_id, due_at) "
+                         "SELECT id, created_at FROM words")
+            days = conn.execute(
+                "SELECT DISTINCT date(reviewed_at, 'localtime') AS day FROM reviews"
+            ).fetchall()
+            from datetime import date
+            for row in days:
+                if not row["day"]:
+                    continue
+                day = date.fromisoformat(row["day"])
+                _, end = local_day_bounds(day)
+                pending = conn.execute(
+                    "SELECT 1 FROM words w WHERE julianday(w.created_at) < julianday(?) "
+                    "AND julianday(COALESCE((SELECT r.new_due FROM reviews r "
+                    "WHERE r.word_id=w.id AND julianday(r.reviewed_at)<julianday(?) "
+                    "ORDER BY julianday(r.reviewed_at) DESC, r.id DESC LIMIT 1), "
+                    "w.created_at)) < julianday(?) LIMIT 1", (end, end, end)
+                ).fetchone()
+                if not pending:
+                    conn.execute("INSERT OR IGNORE INTO completed_days(day) VALUES(?)", (row["day"],))
+            conn.execute("INSERT OR REPLACE INTO schema_meta(key,value) VALUES('review_activity_v1','1')")
 
     # ------------------------------------------------------------------ #
     # Connection handling
@@ -217,6 +268,8 @@ class Database:
             (text, normalize(text), source, target, status or STATUS_NEW, now, now),
         )
         word_id = cur.lastrowid
+        self._execute("INSERT OR IGNORE INTO added_days(day) VALUES(?)",
+                      (datetime.fromisoformat(now).astimezone().date().isoformat(),))
         self._merge_meanings(word_id, meanings, origin)
         self._ensure_progress(word_id, now)
         return word_id, True
@@ -352,7 +405,6 @@ class Database:
         )
 
     def get_progress(self, word_id: int) -> dict:
-        self._ensure_progress(word_id)
         row = self._conn().execute(
             "SELECT due_at, interval_days, ease, reps, lapses, last_review_at "
             "FROM progress WHERE word_id = ?",
@@ -394,6 +446,71 @@ class Database:
             (source, target, now),
         ).fetchone()
         return row["c"]
+
+    def review_queue(self, cutoff: str, source=None, target=None) -> list[dict]:
+        query = ("SELECT w.* FROM words w JOIN progress p ON p.word_id=w.id "
+                 "WHERE (p.due_at IS NULL OR julianday(p.due_at)<=julianday(?))")
+        params = [cutoff]
+        if source is not None and target is not None:
+            query += " AND w.source_lang=? AND w.target_lang=?"
+            params.extend((source, target))
+        query += " ORDER BY p.due_at, w.id"
+        return [self._word_dict(row) for row in self._conn().execute(query, params).fetchall()]
+
+    def record_review(self, word_id, rating, previous_due, outcome, reviewed_at) -> None:
+        """Persist the schedule and its history together."""
+        conn = self._conn()
+        with self._write_lock, conn:
+            conn.execute(
+                "UPDATE progress SET due_at=?, interval_days=?, ease=?, reps=?, lapses=?, "
+                "last_review_at=? WHERE word_id=?",
+                (outcome.due_at, outcome.interval_days, outcome.ease, outcome.reps,
+                 outcome.lapses, reviewed_at, word_id))
+            conn.execute("UPDATE words SET status=?, updated_at=? WHERE id=?",
+                         (outcome.status, reviewed_at, word_id))
+            conn.execute(
+                "INSERT INTO reviews(word_id,reviewed_at,rating,previous_due,new_due,interval_days,ease,reps) "
+                "VALUES(?,?,?,?,?,?,?,?)",
+                (word_id, reviewed_at, rating, previous_due, outcome.due_at,
+                 outcome.interval_days, outcome.ease, outcome.reps))
+            pending = conn.execute(
+                "SELECT 1 FROM progress WHERE due_at IS NULL OR julianday(due_at)<julianday(?) LIMIT 1",
+                (local_day_bounds()[1],)).fetchone()
+            if not pending:
+                day = datetime.fromisoformat(reviewed_at).astimezone().date().isoformat()
+                conn.execute("INSERT OR IGNORE INTO completed_days(day) VALUES(?)", (day,))
+
+    def dashboard_stats(self, start: str | None, end: str, today_start: str,
+                        today_end: str, now: str) -> dict:
+        conn = self._conn()
+        def count(sql, args=()):
+            return conn.execute(sql, args).fetchone()[0]
+        total = count("SELECT COUNT(*) FROM words")
+        added = count("SELECT COUNT(*) FROM words WHERE julianday(created_at)<julianday(?) "
+                      "AND (? IS NULL OR julianday(created_at)>=julianday(?))", (end, start, start))
+        reviews = count("SELECT COUNT(*) FROM reviews WHERE julianday(reviewed_at)<julianday(?) "
+                        "AND (? IS NULL OR julianday(reviewed_at)>=julianday(?))", (end, start, start))
+        successful = count("SELECT COUNT(*) FROM reviews WHERE rating IN ('easy','remembered','hard') "
+                           "AND julianday(reviewed_at)<julianday(?) "
+                           "AND (? IS NULL OR julianday(reviewed_at)>=julianday(?))", (end, start, start))
+        due = count("SELECT COUNT(*) FROM progress WHERE due_at IS NULL OR julianday(due_at)<julianday(?)",
+                    (today_end,))
+        ready = count("SELECT COUNT(*) FROM progress WHERE due_at IS NULL OR julianday(due_at)<=julianday(?)",
+                      (now,))
+        done = count("SELECT COUNT(DISTINCT r.word_id) FROM reviews r JOIN progress p ON p.word_id=r.word_id "
+                     "WHERE julianday(r.reviewed_at)>=julianday(?) AND julianday(r.reviewed_at)<julianday(?) "
+                     "AND julianday(p.due_at)>=julianday(?)", (today_start, today_end, today_end))
+        active = {r[0] for r in conn.execute(
+            "SELECT day FROM added_days UNION SELECT day FROM completed_days")}
+        day = datetime.fromisoformat(now).astimezone().date()
+        if day.isoformat() not in active:
+            day -= timedelta(days=1)
+        streak = 0
+        while day.isoformat() in active:
+            streak += 1
+            day -= timedelta(days=1)
+        return dict(total=total, added=added, reviews=reviews, due=due, ready=ready, done=done,
+                    streak=streak, accuracy=100 * successful / reviews if reviews else None)
 
     # ------------------------------------------------------------------ #
     # Review history
@@ -484,6 +601,12 @@ class Database:
 
 
 _SCHEMA = """
+CREATE TABLE IF NOT EXISTS added_days (
+    day TEXT PRIMARY KEY
+);
+CREATE TABLE IF NOT EXISTS completed_days (
+    day TEXT PRIMARY KEY
+);
 CREATE TABLE IF NOT EXISTS schema_meta (
     key   TEXT PRIMARY KEY,
     value TEXT

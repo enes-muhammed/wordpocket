@@ -12,6 +12,7 @@ from datetime import datetime
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
+    QGridLayout,
     QComboBox,
     QDialog,
     QDialogButtonBox,
@@ -205,7 +206,7 @@ class DictionaryWindow(QWidget):
             title.setFont(font)
             layout.addWidget(title)
 
-        filters = QHBoxLayout()
+        filters = QGridLayout()
         filters.setSpacing(8)
 
         self.source_combo = QComboBox()
@@ -230,15 +231,15 @@ class DictionaryWindow(QWidget):
             self.sort_combo.addItem(self.loc.get(key), value)
         self.sort_combo.currentIndexChanged.connect(self.reload)
 
-        filters.addWidget(QLabel(self.loc.get("LANGUAGE_PAIR")))
-        filters.addWidget(self.source_combo)
-        filters.addWidget(self.target_combo)
-        filters.addSpacing(8)
-        filters.addWidget(self.search_edit, 1)
-        filters.addWidget(QLabel(self.loc.get("FILTER_STATUS")))
-        filters.addWidget(self.status_combo)
-        filters.addWidget(QLabel(self.loc.get("SORT_BY")))
-        filters.addWidget(self.sort_combo)
+        filters.addWidget(QLabel(self.loc.get("LANGUAGE_PAIR")), 0, 0)
+        filters.addWidget(self.source_combo, 0, 1)
+        filters.addWidget(self.target_combo, 0, 2)
+        filters.addWidget(self.search_edit, 0, 3, 1, 3)
+        filters.addWidget(QLabel(self.loc.get("FILTER_STATUS")), 1, 0)
+        filters.addWidget(self.status_combo, 1, 1, 1, 2)
+        filters.addWidget(QLabel(self.loc.get("SORT_BY")), 1, 3)
+        filters.addWidget(self.sort_combo, 1, 4, 1, 2)
+        filters.setColumnStretch(5, 1)
         layout.addLayout(filters)
 
         self.stack = QStackedWidget()

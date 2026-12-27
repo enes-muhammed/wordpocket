@@ -1,9 +1,4 @@
-"""The small main translation window, system tray and shortcut handling.
-
-The visual design of the main translation window is intentionally preserved
-from the original application (layout, sizes, colours, typography and icons).
-The only behavioural change is a corrected, smoother Pin mode.
-"""
+""" YENİ KOD!! The compact translation window, system tray and shortcut handling."""
 
 from __future__ import annotations
 
@@ -11,7 +6,7 @@ import os
 import time
 import uuid
 
-from PySide6.QtCore import QEvent, Qt, QTimer, Signal, QObject, QMimeData
+from PySide6.QtCore import QEvent, Qt, QTimer, Signal, QObject, QMimeData, QSize
 from PySide6.QtGui import (
     QAction,
     QGuiApplication,
@@ -41,7 +36,7 @@ from database import Database
 from dashboard import DashboardWindow
 from settings import FirstRunWizard, SettingsManager
 from translator import TranslationService
-from ui_components import get_app_icon
+from ui_components import get_app_icon, tinted_icon, window_qss
 
 try:  # Optional: global shortcuts / clipboard access.
     import pyperclip
@@ -352,6 +347,11 @@ class DictionaryApp(QWidget):
         self.settings_manager = SettingsManager(self.database)
         self.language_manager = LanguageManager()
         self.theme_manager = ThemeManager(self.settings_manager.get("theme_mode", "system"))
+        app = QApplication.instance()
+        font = app.font()
+        font.setPointSize(10)
+        app.setFont(font)
+        QApplication.instance().setStyleSheet(window_qss(self.theme_manager.colors))
         self.localization_manager = LocalizationManager(
             self.settings_manager.get("display_language", "tr")
         )
@@ -364,7 +364,7 @@ class DictionaryApp(QWidget):
         self.setGeometry(1210, 100, 300, 120)
         self.setWindowIcon(get_app_icon(self.path_manager.icons_dir))
         self.always_on_top = False
-        self._radius = 6 if IS_WINDOWS_11 else 0
+        self._radius = 4 if IS_WINDOWS_11 else 0
         self._pre_pin_geometry = None
         self._drag_offset = None
 
@@ -402,13 +402,14 @@ class DictionaryApp(QWidget):
         )
 
         rect = self.rect().adjusted(1, 1, -1, -1)
-        radius = 6 if self.always_on_top else self._radius
+        radius = 4 if self.always_on_top else self._radius
 
         path = QPainterPath()
         path.addRoundedRect(rect, radius, radius)
 
         background = QColor(self.theme_manager.colors["background"])
-        painter.setPen(Qt.PenStyle.NoPen)
+        from PySide6.QtGui import QPen
+        painter.setPen(QPen(QColor(self.theme_manager.colors["border"]), 1))
         painter.setBrush(background)
         painter.drawPath(path)
 
@@ -465,21 +466,21 @@ class DictionaryApp(QWidget):
         button_row = QHBoxLayout()
         button_row.setSpacing(6)
 
-        self.pin_button = self._action_button("📌", "button_pin",
+        self.pin_button = self._action_button("pin2.svg", "button_pin",
                                               self.localization_manager.get("PIN_TOOLTIP"))
         self.pin_button.clicked.connect(self.toggle_pin)
 
         self.dashboard_button = self._action_button(
-            "📊", "button_dashboard",
+            "dashboard.svg", "button_dashboard",
             self.localization_manager.get("DASHBOARD_TOOLTIP"))
         self.dashboard_button.clicked.connect(
             lambda: self.open_dashboard("overview"))
 
-        self.save_button = self._action_button("💾", "button_save",
+        self.save_button = self._action_button("save.svg", "button_save",
                                                self.localization_manager.get("SAVE_TOOLTIP"))
         self.save_button.clicked.connect(self.save_to_dictionary)
 
-        self.settings_button = self._action_button("⚙", "button_settings",
+        self.settings_button = self._action_button("settings.svg", "button_settings",
                                                    self.localization_manager.get("SETTINGS_TOOLTIP"))
         self.settings_button.clicked.connect(
             lambda: self.open_dashboard("settings"))
@@ -512,6 +513,10 @@ class DictionaryApp(QWidget):
             color: {c['text']};
             min-height: 30px;
             max-height: 30px;
+            selection-background-color: {c['button_primary']};
+            QLineEdit:hover {{ border-color: {c['text_hint']}; }}
+            QLineEdit:focus {{ border-color: {c['text']}; }}
+            QLineEdit:disabled {{ color: {c['muted']}; background-color: {c['track']}; }}
         """
 
     def _create_language_button(self, lang_key: str, is_source: bool) -> QPushButton:
@@ -538,26 +543,35 @@ class DictionaryApp(QWidget):
 
     def _language_button_style(self, is_source: bool) -> str:
         c = self.theme_manager.colors
-        base = "button_source" if is_source else "button_target"
         return f"""
             QPushButton {{
-                background-color: {c[base]};
-                color: white;
-                border: none;
+                background-color: {c['surface']};
+                color: {c['text']};
+                border: 1px solid {c['border']};
                 border-radius: 4px;
                 font-weight: bold;
                 font-size: 10pt;
+                padding: 0px;
                 min-width: 52px;
                 max-width: 52px;
                 min-height: 44px;
                 max-height: 44px;
             }}
-            QPushButton:hover {{ background-color: {c[base + '_hover']}; }}
-            QPushButton:pressed {{ background-color: {c[base + '_pressed']}; }}
+            QPushButton:hover {{ background-color: {c['track']}; }}
+            QPushButton:pressed {{ background-color: {c['border']}; }}
+            QPushButton:focus {{ border-color: {c['text_hint']}; }}
+            QPushButton:disabled {{ color: {c['muted']}; background-color: {c['track']}; }}
         """
 
-    def _action_button(self, glyph: str, color_key: str, tooltip: str) -> QPushButton:
-        button = QPushButton(glyph)
+    def _set_action_icon(self, button: QPushButton, filename: str) -> None:
+        color = "#ffffff" if filename == "save.svg" else self.theme_manager.colors["text"]
+        button.setIcon(tinted_icon(self.path_manager.icon_path(filename), color))
+        button.setIconSize(QSize(20, 20))
+        button.setProperty("icon_file", filename)
+
+    def _action_button(self, filename: str, color_key: str, tooltip: str) -> QPushButton:
+        button = QPushButton()
+        self._set_action_icon(button, filename)
         button.setCursor(Qt.PointingHandCursor)
         button.setToolTip(tooltip)
         button.setStyleSheet(self._action_button_style(color_key))
@@ -565,22 +579,29 @@ class DictionaryApp(QWidget):
 
     def _action_button_style(self, color_key: str) -> str:
         c = self.theme_manager.colors
-        text_color = "black" if color_key == "button_settings" else "white"
+        primary = color_key == "button_save"
+        text_color = "white" if primary else c["text"]
+        background = c[color_key] if primary else c["surface"]
+        hover = c[color_key + "_hover"] if primary else c["track"]
+        pressed = c[color_key + "_pressed"] if primary else c["border"]
+
         return f"""
         QPushButton {{
-            background-color: {c[color_key]};
+            background-color: {background};
             color: {text_color};
-            border: none;
+            border: 1px solid {c['border']};
             border-radius: 4px;
             font-size: 14pt;
             padding: 6px;
             min-width: 40px;
             max-width: 40px;
-            min-height: 30px;
-            max-height: 30px;
+            min-height: 29px;
+            max-height: 29px;
         }}
-        QPushButton:hover {{ background-color: {c[color_key + '_hover']}; }}
-        QPushButton:pressed {{ background-color: {c[color_key + '_pressed']}; }}
+        QPushButton:hover {{ background-color: {hover}; }}
+        QPushButton:pressed {{ background-color: {pressed}; }}
+        QPushButton:focus {{ border-color: {c['text_hint']}; }}
+        QPushButton:disabled {{ color: {c['muted']}; background-color: {c['track']}; }}
         """
 
     # ------------------------------------------------------------------ #
@@ -739,7 +760,7 @@ class DictionaryApp(QWidget):
         self.setAutoFillBackground(False)
         self._apply_content_style()
 
-        self.pin_button.setText("📍")
+        self._set_action_icon(self.pin_button, "pin1.svg")
         self.pin_button.setToolTip(
             self.localization_manager.get("UNPIN_TOOLTIP")
         )
@@ -769,7 +790,7 @@ class DictionaryApp(QWidget):
         self.setAutoFillBackground(True)
         self._apply_content_style()
 
-        self.pin_button.setText("📌")
+        self._set_action_icon(self.pin_button, "pin2.svg")
         self.pin_button.setToolTip(
             self.localization_manager.get("PIN_TOOLTIP")
         )
@@ -899,6 +920,7 @@ class DictionaryApp(QWidget):
     # ------------------------------------------------------------------ #
 
     def apply_new_theme(self) -> None:
+        QApplication.instance().setStyleSheet(window_qss(self.theme_manager.colors))
         self._apply_content_style()
         self.word_entry.setStyleSheet(self._input_style("input_border"))
         self.translation_entry.setStyleSheet(self._input_style("translation_border"))
@@ -909,6 +931,7 @@ class DictionaryApp(QWidget):
                             (self.save_button, "button_save"),
                             (self.settings_button, "button_settings")):
             button.setStyleSheet(self._action_button_style(key))
+            self._set_action_icon(button, button.property("icon_file"))
         self.update_ui_texts()
 
     def update_ui_texts(self) -> None:

@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QRadioButton,
     QScrollArea,
+    QStackedWidget,
     QTabWidget,
     QVBoxLayout,
     QWidget,
@@ -92,6 +93,7 @@ class SettingsPanel(QWidget):
 
     def __init__(self, app, parent: QWidget | None = None) -> None:
         super().__init__(parent)
+        self.setObjectName("SettingsPanel")
         self.app = app
         self.settings = app.settings_manager
         self.language_manager = app.language_manager
@@ -119,9 +121,9 @@ class SettingsPanel(QWidget):
         )
         layout.addWidget(self.header)
 
-        tabs = QTabWidget()
-        tabs.addTab(self._build_display_tab(), self.localization.get("DISPLAY_THEME_TAB"))
-        tabs.addTab(
+        pages = []
+        pages.append((self._build_display_tab(), self.localization.get("DISPLAY_THEME_TAB")))
+        pages.append((
             self._build_language_tab(
                 self.localization.get("SOURCE_LANGUAGES_TAB"),
                 self.localization.get("SOURCE_LANGUAGES_DESC"),
@@ -129,8 +131,8 @@ class SettingsPanel(QWidget):
                 self._source_checked, self._source_order, is_source=True,
             ),
             self.localization.get("SOURCE_LANGUAGES_TAB"),
-        )
-        tabs.addTab(
+        ))
+        pages.append((
             self._build_language_tab(
                 self.localization.get("TARGET_LANGUAGES_TAB"),
                 self.localization.get("TARGET_LANGUAGES_DESC"),
@@ -138,10 +140,28 @@ class SettingsPanel(QWidget):
                 self._target_checked, self._target_order, is_source=False,
             ),
             self.localization.get("TARGET_LANGUAGES_TAB"),
-        )
-        tabs.addTab(self._build_shortcuts_tab(), self.localization.get("SHORTCUTS_TAB"))
-        tabs.addTab(self._build_help_tab(), self.localization.get("HELP_TAB"))
-        layout.addWidget(tabs, 1)
+        ))
+        pages.append((self._build_shortcuts_tab(), self.localization.get("SHORTCUTS_TAB")))
+        pages.append((self._build_help_tab(), self.localization.get("HELP_TAB")))
+        body = QHBoxLayout()
+        body.setSpacing(18)
+        self.category_list = QListWidget()
+        self.category_list.setObjectName("SettingsCategories")
+        self.category_list.setFixedWidth(150)
+        self.category_list.setSpacing(2)
+        self.category_stack = QStackedWidget()
+        for page, title in pages:
+            self.category_list.addItem(title)
+            scroll = QScrollArea()
+            scroll.setWidgetResizable(True)
+            scroll.setFrameShape(QScrollArea.NoFrame)
+            scroll.setWidget(page)
+            self.category_stack.addWidget(scroll)
+        self.category_list.currentRowChanged.connect(self.category_stack.setCurrentIndex)
+        self.category_list.setCurrentRow(0)
+        body.addWidget(self.category_list)
+        body.addWidget(self.category_stack, 1)
+        layout.addLayout(body, 1)
 
         footer = QHBoxLayout()
         footer.setSpacing(12)
@@ -472,7 +492,7 @@ class FirstRunWizard(QWizard):
                 background-color: {c['language_list']};
                 color: {c['text']};
                 border: 1px solid {c['border']};
-                border-radius: 8px;
+                border-radius: 4px;
                 padding: 4px;
             }}
             QListWidget::item {{ padding: 5px 6px; }}
@@ -482,7 +502,7 @@ class FirstRunWizard(QWizard):
                 background-color: {c['button']};
                 color: #FFFFFF;
                 border: none;
-                border-radius: 6px;
+                border-radius: 4px;
                 padding: 7px 16px;
                 min-width: 80px;
             }}

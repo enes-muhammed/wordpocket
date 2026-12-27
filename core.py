@@ -375,16 +375,49 @@ _LIGHT_COLORS = {
     "accent_soft": "#EAF0FF",
 }
 
+def _neutral_palette(dark: bool) -> dict:
+    """Shared neutral tokens for both desktop themes."""
+    base = dict(_DARK_COLORS if dark else _LIGHT_COLORS)
+    if dark:
+        background, surface, border, text, hint = "#171717", "#222222", "#383838", "#eeeeee", "#aaaaaa"
+        primary, hover, pressed = "#494949", "#585858", "#363636"
+        side, selected, track = "#1b1b1b", "#383838", "#303030"
+    else:
+        background, surface, border, text, hint = "#f2f2f2", "#ffffff", "#d8d8d8", "#202020", "#606060"
+        primary, hover, pressed = "#303030", "#454545", "#202020"
+        side, selected, track = "#e9e9e9", "#303030", "#dedede"
+    base.update(
+        background=background, surface=surface, border=border, divider=border,
+        text=text, text_hint=hint, text_hint_italic=hint, muted=hint,
+        placeholder_text=hint, language_list=track, track=track,
+        label_bg=background, combo_bg=surface, menu_bg=surface,
+        menu_item_hover=track, list_selected_bg=selected,
+        list_selected_text="#ffffff", sidebar_bg=side, sidebar_text=hint,
+        sidebar_hover=track, sidebar_selected=selected, sidebar_selected_text="#ffffff",
+        card_bg=surface, accent=primary, accent_soft=track,
+        input_border=border, translation_border=border,
+    )
+    for key in ("button_primary", "button_source", "button_target", "button_save",
+                "button_table", "button_settings", "button_pin", "button_dashboard"):
+        base[key] = primary
+        base[key + "_hover"] = hover
+        base[key + "_pressed"] = pressed
+    return base
+
+
+_DARK_COLORS = _neutral_palette(True)
+_LIGHT_COLORS = _neutral_palette(False)
+
 # The first-run wizard intentionally keeps a dark look in both themes.
 _WIZARD_COLORS = {
-    "background": "#2e2e2e",
-    "language_list": "#4d4d4d",
+    "background": "#171717",
+    "language_list": "#222222",
     "text": "#FFFFFF",
-    "button": "#4B6FFF",
-    "button_hover": "#6f8cff",
-    "button_pressed": "#2a55ff",
-    "border": "#666666",
-    "list_selected_bg": "#005A9E",
+    "button": "#494949",
+    "button_hover": "#585858",
+    "button_pressed": "#363636",
+    "border": "#383838",
+    "list_selected_bg": "#494949",
     "list_selected_text": "#FFFFFF",
 }
 

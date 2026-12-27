@@ -14,7 +14,7 @@ re-setting a single stylesheet (see :func:`ui_components.dashboard_qss`).
 
 from __future__ import annotations
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (
     QButtonGroup,
     QComboBox,
@@ -31,7 +31,9 @@ from PySide6.QtWidgets import (
 )
 
 from core import APP_NAME, APP_VERSION
-from database import utcnow
+from database import utcnow, local_day_bounds
+from calendar import monthrange
+from datetime import datetime, timedelta, timezone
 from dictionary import DictionaryWindow
 from learning import ReviewWindow
 from settings import SettingsPanel
@@ -68,6 +70,17 @@ class DashboardWindow(QWidget):
         self._build_ui()
         self.apply_theme()
         self.show_page("overview")
+        self.refresh_timer = QTimer(self)
+        self.refresh_timer.setInterval(60000)
+        self.refresh_timer.timeout.connect(self._refresh_visible)
+        self.refresh_timer.start()
+
+    def _refresh_visible(self) -> None:
+        if self.isVisible():
+            if self.stack.currentWidget() is self._pages["overview"]:
+                self._refresh_overview()
+            elif self.stack.currentWidget() is self._pages["learning"]:
+                self._refresh_learning()
 
     # ------------------------------------------------------------------ #
     # Shell
@@ -148,110 +161,99 @@ class DashboardWindow(QWidget):
 
     def _build_overview_page(self) -> QWidget:
         page, layout = self._scroll_page()
-        layout.addWidget(PageHeader(
-            self.loc.get("OVERVIEW_TITLE"), self.loc.get("OVERVIEW_SUBTITLE")
-        ))
+        header_row = QHBoxLayout()
+        header_row.addWidget(PageHeader(self.loc.get("OVERVIEW_TITLE"),
+                                        self.loc.get("OVERVIEW_SUBTITLE")), 1)
+        self.period_combo = QComboBox()
+        for key in ("PERIOD_TODAY", "PERIOD_WEEK", "PERIOD_MONTH", "PERIOD_QUARTER", "PERIOD_ALL"):
+            self.period_combo.addItem(self.loc.get(key), key)
+        self.period_combo.setCurrentIndex(1)
+        header_row.addWidget(self.period_combo, alignment=Qt.AlignTop)
+        layout.addLayout(header_row)
 
-        self.overview_empty = QLabel(self.loc.get("OVERVIEW_EMPTY"))
-        self.overview_empty.setObjectName("Muted")
-        self.overview_empty.setWordWrap(True)
-        layout.addWidget(self.overview_empty)
+        daily = QFrame()
+        daily.setObjectName("DashboardHero")
+        daily_layout = QVBoxLayout(daily)
+        daily_layout.setContentsMargins(20, 18, 20, 18)
+        daily_layout.setSpacing(10)
+        daily_layout.addWidget(self._heading("DASH_DAILY"))
+        self.daily_caption = QLabel()
+        self.daily_caption.setObjectName("Caption")
+        daily_layout.addWidget(self.daily_caption)
+        self.daily_progress = QProgressBar()
+        self.daily_progress.setObjectName("StatProgress")
+        self.daily_progress.setTextVisible(False)
+        daily_layout.addWidget(self.daily_progress)
+        self.daily_button = QPushButton(self.loc.get("DASH_START"))
+        self.daily_button.setObjectName("PrimaryAction")
+        self.daily_button.clicked.connect(self._start_daily)
+        daily_layout.addWidget(self.daily_button, alignment=Qt.AlignLeft)
+        layout.addWidget(daily)
 
-        layout.addWidget(self._heading("OVERVIEW_STATS_TITLE"))
-        stats_grid = QGridLayout()
-        stats_grid.setSpacing(14)
-        self.stat_cards: dict[str, StatCard] = {}
-        for index, (key, label_key) in enumerate((
-            ("total", "STAT_TOTAL"),
-            ("due", "STAT_DUE"),
-            ("mastered", "STAT_MASTERED"),
-            ("learning", "STAT_LEARNING"),
-        )):
-            card = StatCard(self.loc.get(label_key))
+        grid = QGridLayout()
+        grid.setSpacing(12)
+        self.stat_cards = {}
+        for col, (key, label) in enumerate((("total", "DASH_TOTAL"), ("added", "DASH_ADDED"),
+                                            ("streak", "DASH_STREAK"))):
+            card = StatCard(self.loc.get(label))
             self.stat_cards[key] = card
-            stats_grid.addWidget(card, 0, index)
-        layout.addLayout(stats_grid)
-
-        layout.addWidget(self._heading("OVERVIEW_PROGRESS_TITLE"))
-        progress_panel = QFrame()
-        progress_panel.setObjectName("CardPanel")
-        progress_layout = QVBoxLayout(progress_panel)
-        progress_layout.setContentsMargins(18, 16, 18, 16)
-        progress_layout.setSpacing(10)
-        self.progress_caption = QLabel()
-        self.progress_caption.setObjectName("Caption")
-        self.progress_bar = QProgressBar()
-        self.progress_bar.setObjectName("StatProgress")
-        self.progress_bar.setRange(0, 100)
-        self.progress_bar.setTextVisible(False)
-        progress_layout.addWidget(self.progress_caption)
-        progress_layout.addWidget(self.progress_bar)
-        layout.addWidget(progress_panel)
-
-        layout.addWidget(self._heading("OVERVIEW_USAGE_TITLE"))
-        usage_grid = QGridLayout()
-        usage_grid.setSpacing(14)
-        self.usage_cards: dict[str, StatCard] = {}
-        for index, (key, label_key) in enumerate((
-            ("reviews", "STAT_REVIEWS"),
-            ("accuracy", "STAT_ACCURACY"),
-            ("pair", "OVERVIEW_PAIR_LABEL"),
-            ("pairs", "OVERVIEW_PAIRS_USED"),
-        )):
-            card = StatCard(self.loc.get(label_key))
+            grid.addWidget(card, 0, col)
+        layout.addLayout(grid)
+        layout.addWidget(self._heading("DASH_ACTIVITY"))
+        detail = QGridLayout()
+        detail.setSpacing(12)
+        self.usage_cards = {}
+        for col, (key, label) in enumerate((("reviews", "STAT_REVIEWS"), ("accuracy", "DASH_ACCURACY"))):
+            card = StatCard(self.loc.get(label))
             self.usage_cards[key] = card
-            usage_grid.addWidget(card, 0, index)
-        layout.addLayout(usage_grid)
-
+            detail.addWidget(card, 0, col)
+        layout.addLayout(detail)
         layout.addStretch()
+        self.period_combo.currentIndexChanged.connect(self._refresh_overview)
         return page
 
-    def _refresh_overview(self) -> None:
-        stats = self._gather_stats()
-        loc = self.loc
-        self.overview_empty.setVisible(stats["total"] == 0)
-
-        self.stat_cards["total"].set_value(str(stats["total"]))
-        self.stat_cards["due"].set_value(str(stats["due"]))
-        self.stat_cards["mastered"].set_value(str(stats["mastered"]))
-        self.stat_cards["learning"].set_value(str(stats["learning"]))
-
-        self.usage_cards["reviews"].set_value(str(stats["reviews"]))
-        self.usage_cards["accuracy"].set_value(
-            loc.get("PERCENT", value=f"{stats['accuracy']:.0f}")
-        )
-        source = self.app.settings_manager.get("current_source_lang", "ENG")
-        target = self.app.settings_manager.get("current_target_lang", "TUR")
-        self.usage_cards["pair"].set_value(f"{source} → {target}")
-        self.usage_cards["pairs"].set_value(str(stats["pairs"]))
-
-        total = stats["total"]
-        mastered = stats["mastered"]
-        self.progress_bar.setValue(int(round(mastered / total * 100)) if total else 0)
-        if total:
-            self.progress_caption.setText(
-                loc.get("OVERVIEW_PROGRESS_CAPTION", mastered=mastered, total=total)
-            )
+    def _refresh_overview(self, *_args) -> None:
+        now = datetime.now(timezone.utc)
+        local = now.astimezone()
+        day = local.date()
+        today_start, today_end = local_day_bounds(day)
+        period = self.period_combo.currentData()
+        if period == "PERIOD_TODAY":
+            start = today_start
+        elif period == "PERIOD_WEEK":
+            start = local_day_bounds(day - timedelta(days=day.weekday()))[0]
+        elif period == "PERIOD_MONTH":
+            start = local_day_bounds(day.replace(day=1))[0]
+        elif period == "PERIOD_QUARTER":
+            month_index = day.year * 12 + day.month - 1 - 3
+            year, month = month_index // 12, month_index % 12 + 1
+            start = local_day_bounds(day.replace(year=year, month=month,
+                                                 day=min(day.day, monthrange(year, month)[1])))[0]
         else:
-            self.progress_caption.setText(loc.get("OVERVIEW_PROGRESS_EMPTY"))
+            start = None
+        stats = self.database.dashboard_stats(start, today_end, today_start, today_end, now.isoformat())
+        self.stat_cards["total"].set_value(str(stats["total"]))
+        self.stat_cards["added"].set_value(str(stats["added"]))
+        self.stat_cards["streak"].set_value(self.loc.get("DASH_DAYS", days=stats["streak"]))
+        self.usage_cards["reviews"].set_value(str(stats["reviews"]))
+        accuracy = stats["accuracy"]
+        self.usage_cards["accuracy"].set_value(
+            self.loc.get("PERCENT", value=f"{accuracy:.0f}") if accuracy is not None else "—")
+        done, remaining = stats["done"], stats["due"]
+        total = done + remaining
+        self.daily_caption.setText(
+            self.loc.get("DASH_DAILY_PROGRESS", done=done, total=total, remaining=remaining)
+            if remaining else self.loc.get("DASH_DAILY_DONE"))
+        self.daily_progress.setRange(0, max(1, total))
+        self.daily_progress.setValue(done if remaining else max(1, total))
+        self.daily_button.setEnabled(stats["ready"] > 0)
+        self.daily_button.setToolTip(self.loc.get("DASH_WAIT") if remaining and not stats["ready"] else "")
 
-    def _gather_stats(self) -> dict:
-        """Aggregate the statistics of every language pair."""
-        now = utcnow()
-        pairs = self.database.language_pairs()
-        aggregate = {"total": 0, "due": 0, "reviews": 0,
-                     "mastered": 0, "learning": 0, "review": 0}
-        good = 0.0
-        for source, target in pairs:
-            pair_stats = self.database.stats(source, target, now)
-            for key in aggregate:
-                aggregate[key] += pair_stats[key]
-            good += pair_stats["accuracy"] * pair_stats["reviews"] / 100.0
-        aggregate["accuracy"] = (
-            good / aggregate["reviews"] * 100 if aggregate["reviews"] else 0.0
-        )
-        aggregate["pairs"] = len(pairs)
-        return aggregate
+    def _start_daily(self) -> None:
+        window = ReviewWindow(self, self.database, self.language_manager, self.loc,
+                              self.theme_manager.colors, None, None)
+        window.exec()
+        self._refresh_overview()
 
     # ------------------------------------------------------------------ #
     # Dictionary page

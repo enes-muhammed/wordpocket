@@ -57,7 +57,12 @@ class ReviewOutcome:
 
 
 class SM2Scheduler:
-    """SM-2 style scheduler independent of any UI or storage."""
+    """Bounded interval growth using a per-card, persistent ease multiplier.
+
+    Ease is a compact memory-strength proxy. Successful reviews multiply the
+    previous interval by a grade-specific factor. A lapse resets the interval
+    to a short relearning step and lowers the multiplier.
+    """
 
     MIN_EASE = 1.3
     MAX_EASE = 3.5
@@ -68,34 +73,37 @@ class SM2Scheduler:
     def schedule(self, state: CardState, rating: str,
                  now: datetime | None = None) -> ReviewOutcome:
         now = now or datetime.now(timezone.utc)
-        ease = state.ease or 2.5
+        if rating not in RATINGS:
+            raise ValueError(f"Unknown rating: {rating}")
+        ease = min(self.MAX_EASE, max(self.MIN_EASE, state.ease or 2.5))
         reps = state.reps or 0
         interval = state.interval_days or 0.0
         lapses = state.lapses or 0
 
         if rating == RATING_FORGOT:
+            delay = self.RELEARN_DELAY.total_seconds()
+            if reps == 0 and lapses and 0 < interval < 0.25:
+                delay = max(60, min(delay, interval * 86400 * 0.65))
             reps = 0
-            interval = 0.0
+            interval = delay / 86400
             lapses += 1
             ease = max(self.MIN_EASE, ease - 0.20)
-            due = now + self.RELEARN_DELAY
+            due = now + timedelta(seconds=delay)
         else:
-            if rating == RATING_HARD:
-                ease = max(self.MIN_EASE, ease - 0.15)
-                factor = 1.2
-            elif rating == RATING_REMEMBERED:
-                factor = ease
-            else:  # RATING_EASY
-                ease = min(self.MAX_EASE, ease + 0.15)
-                factor = ease * 1.3
-
+            delta, scale, initial = {
+                RATING_HARD: (-0.15, 0.52, 0.5),
+                RATING_REMEMBERED: (0.0, 0.75, 1.0),
+                RATING_EASY: (0.15, 0.95, 2.0),
+            }[rating]
+            ease = min(self.MAX_EASE, max(self.MIN_EASE, ease + delta))
+            factor = min(2.6, max(1.1, ease * scale))
             reps += 1
-            if reps == 1:
-                interval = 1.0
-            elif reps == 2:
-                interval = 6.0
+            if reps == 1 and lapses and interval < 0.25:
+                interval = {RATING_HARD: 0.05, RATING_REMEMBERED: 0.25, RATING_EASY: 0.5}[rating]
+            elif reps == 1:
+                interval = initial * min(1.25, ease / 2.5)
             else:
-                interval = max(1.0, interval * factor)
+                interval = min(3650.0, interval * factor)
             interval = round(interval, 2)
             due = now + timedelta(days=interval)
 
@@ -105,7 +113,7 @@ class SM2Scheduler:
             ease=round(ease, 3),
             reps=reps,
             lapses=lapses,
-            status=self.status_for(reps, interval),
+            status=STATUS_LEARNING if rating == RATING_FORGOT else self.status_for(reps, interval),
         )
 
     def status_for(self, reps: int, interval_days: float) -> str:
@@ -113,9 +121,9 @@ class SM2Scheduler:
             return STATUS_NEW
         if interval_days < self.REVIEW_THRESHOLD:
             return STATUS_LEARNING
-        if interval_days < self.MASTERY_THRESHOLD:
-            return STATUS_REVIEW
-        return STATUS_MASTERED
+        # The legacy status denotes a long interval. These cards remain due
+        # for review like every other card.
+        return STATUS_MASTERED if interval_days >= self.MASTERY_THRESHOLD else STATUS_REVIEW
 
 
 def state_from_word(word: dict) -> CardState:
@@ -139,6 +147,9 @@ def format_due(due_at: str | None, localization, now: datetime | None = None) ->
         return localization.get("DUE_TODAY")
     if due.tzinfo is None:
         due = due.replace(tzinfo=timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    due, now = due.astimezone(), now.astimezone()
 
     delta_days = (due.date() - now.date()).days
     if delta_days <= 0:
@@ -230,7 +241,7 @@ class ReviewWindow(QDialog):
         answer_font = self.answer_label.font()
         answer_font.setPointSize(answer_font.pointSize() + 4)
         self.answer_label.setFont(answer_font)
-        self.answer_label.setStyleSheet(f"color: {self.colors['button_primary']};")
+        self.answer_label.setStyleSheet(f"color: {self.colors['text']}; font-weight: bold;")
         self.answer_label.hide()
         card_layout.addWidget(self.answer_label)
 
@@ -273,9 +284,7 @@ class ReviewWindow(QDialog):
     def _load_queue(self) -> None:
         from database import utcnow
 
-        self.queue = self.database.due_words(
-            self.source_lang, self.target_lang, utcnow()
-        )
+        self.queue = self.database.review_queue(utcnow(), self.source_lang, self.target_lang)
         self.total = len(self.queue)
 
     def _show_next(self) -> None:
@@ -292,8 +301,8 @@ class ReviewWindow(QDialog):
         word = self.queue[0]
         self.word_label.setText(word["text"])
         self.lang_label.setText(
-            f"{self.language_manager.name(self.source_lang)} → "
-            f"{self.language_manager.name(self.target_lang)}"
+            f"{self.language_manager.name(word['source_lang'])} → "
+            f"{self.language_manager.name(word['target_lang'])}"
         )
         self.subtitle.setText(self.loc.get("LEARNING_QUESTION_HINT"))
         self._update_progress()
@@ -319,37 +328,20 @@ class ReviewWindow(QDialog):
         state = state_from_word(word)
         outcome = self.scheduler.schedule(state, rating)
 
-        self.database.update_progress(
-            word["id"],
-            due_at=outcome.due_at,
-            interval_days=outcome.interval_days,
-            ease=outcome.ease,
-            reps=outcome.reps,
-            lapses=outcome.lapses,
-            last_review_at=datetime.now(timezone.utc).isoformat(),
-        )
-        self.database.update_word(word["id"], status=outcome.status)
-        self.database.add_review(
-            word["id"], rating, state.due_at, outcome.due_at,
-            outcome.interval_days, outcome.ease, outcome.reps,
-        )
+        self.database.record_review(word["id"], rating, state.due_at, outcome,
+                                    datetime.now(timezone.utc).isoformat())
 
-        if rating in (RATING_REMEMBERED, RATING_EASY):
+        if rating != RATING_FORGOT:
             self.correct += 1
         else:
             self.wrong += 1
-            if rating == RATING_FORGOT:
-                # Re-queue for another pass within this session.
-                word = dict(word)
-                word["due_at"] = outcome.due_at
-                self.queue.append(word)
 
         self._show_next()
 
     def _show_empty(self) -> None:
         if self.total and self.correct + self.wrong > 0:
             self.subtitle.setText(self.loc.get("LEARNING_SESSION_DONE"))
-            self.word_label.setText("🎉")
+            self.word_label.setText(self.loc.get("SUCCESS"))
             self.lang_label.setText(self.loc.get("LEARNING_SESSION_SUMMARY", total=self.total))
         else:
             self.word_label.setText("")
@@ -385,14 +377,18 @@ def _review_qss(colors: dict) -> str:
         QFrame#ReviewCard {{
             background-color: {colors['surface']};
             border: 1px solid {colors['border']};
-            border-radius: 14px;
+            border-radius: 4px;
         }}
-        QPushButton {{ border: none; border-radius: 8px; padding: 8px 16px;
+        QPushButton {{ border: 1px solid {colors['border']}; border-radius: 4px; padding: 8px 16px;
                        color: #FFFFFF; background-color: {colors['button_primary']}; }}
         QPushButton#Primary {{ background-color: {colors['button_primary']}; }}
+        QPushButton:hover {{ background-color: {colors['button_primary_hover']}; }}
+        QPushButton:pressed {{ background-color: {colors['button_primary_pressed']}; }}
+        QPushButton:focus {{ border: 1px solid {colors['text']}; }}
         QPushButton#Primary:hover {{ background-color: {colors['button_primary_hover']}; }}
-        QPushButton#Danger {{ background-color: {colors['danger']}; }}
-        QPushButton#Warning {{ background-color: {colors['warning']}; }}
-        QPushButton#Success {{ background-color: {colors['success']}; }}
+        QPushButton#Danger, QPushButton#Warning, QPushButton#Success {{
+            background-color: {colors['surface']}; color: {colors['text']}; }}
+        QPushButton#Danger:hover, QPushButton#Warning:hover, QPushButton#Success:hover {{
+            background-color: {colors['track']}; }}
         QPushButton#Primary {{ background-color: {colors['button_primary']}; }}
     """

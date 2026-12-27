@@ -1,1 +1,1 @@
-s
+-  uygulamayı biraz boş verip raporu yaz. sonra uygulamaya acele etmeden dönersin sakince.
