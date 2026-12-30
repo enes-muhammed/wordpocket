@@ -29,6 +29,8 @@ from PySide6.QtWidgets import (
 )
 
 from core import APP_NAME, IS_WINDOWS_11, TEXT_DELAY
+from ai import AIService
+from dictionary import WordEditDialog
 from database import ORIGIN_AUTO
 from localization import LocalizationManager
 from core import LanguageManager, PathManager, ThemeManager
@@ -345,6 +347,7 @@ class DictionaryApp(QWidget):
         self.database = Database(self.path_manager.database_path)
         self.database.migrate_legacy(self.path_manager)
         self.settings_manager = SettingsManager(self.database)
+        self.ai_service = AIService(self.settings_manager)
         self.language_manager = LanguageManager()
         self.theme_manager = ThemeManager(self.settings_manager.get("theme_mode", "system"))
         app = QApplication.instance()
@@ -361,7 +364,7 @@ class DictionaryApp(QWidget):
 
         # -- window state --------------------------------------------------- #
         self.setWindowTitle(APP_NAME)
-        self.setGeometry(1210, 100, 300, 120)
+        self.setGeometry(1210, 100, 280, 110)
         self.setWindowIcon(get_app_icon(self.path_manager.icons_dir))
         self.always_on_top = False
         self._radius = 4 if IS_WINDOWS_11 else 0
@@ -430,12 +433,12 @@ class DictionaryApp(QWidget):
         outer_layout.addWidget(self.content_widget)
 
         main_layout = QVBoxLayout(self.content_widget)
-        main_layout.setContentsMargins(8, 8, 8, 8)
-        main_layout.setSpacing(6)
+        main_layout.setContentsMargins(7, 7, 7, 7)
+        main_layout.setSpacing(4)
 
         # -- source row ----------------------------------------------------- #
         source_row = QHBoxLayout()
-        source_row.setSpacing(6)
+        source_row.setSpacing(5)
 
         self.word_entry = QLineEdit()
         self.word_entry.setPlaceholderText(self.localization_manager.get("WORD_PLACEHOLDER"))
@@ -444,12 +447,12 @@ class DictionaryApp(QWidget):
         self.word_entry.returnPressed.connect(self.translate_word)
 
         self.source_lang_button = self._create_language_button(self.current_source_lang, True)
-        source_row.addWidget(self.word_entry, 1)
         source_row.addWidget(self.source_lang_button, 0)
+        source_row.addWidget(self.word_entry, 1)
 
         # -- translation row ------------------------------------------------ #
         translation_row = QHBoxLayout()
-        translation_row.setSpacing(6)
+        translation_row.setSpacing(5)
 
         self.translation_entry = QLineEdit()
         self.translation_entry.setReadOnly(True)
@@ -459,12 +462,12 @@ class DictionaryApp(QWidget):
         self.translation_entry.setStyleSheet(self._input_style("translation_border"))
 
         self.target_lang_button = self._create_language_button(self.current_target_lang, False)
-        translation_row.addWidget(self.translation_entry, 1)
         translation_row.addWidget(self.target_lang_button, 0)
+        translation_row.addWidget(self.translation_entry, 1)
 
         # -- action row ----------------------------------------------------- #
         button_row = QHBoxLayout()
-        button_row.setSpacing(6)
+        button_row.setSpacing(5)
 
         self.pin_button = self._action_button("pin2.svg", "button_pin",
                                               self.localization_manager.get("PIN_TOOLTIP"))
@@ -489,11 +492,59 @@ class DictionaryApp(QWidget):
         button_row.addWidget(self.dashboard_button)
         button_row.addWidget(self.save_button)
         button_row.addWidget(self.settings_button)
+        self.ai_button = QPushButton("AI")
+        self.ai_button.setCursor(Qt.PointingHandCursor)
+        self.ai_button.setToolTip(self.localization_manager.get("AI_COMPLETE"))
+        self.ai_button.setStyleSheet(self._action_button_style("button_dashboard"))
+        self._refresh_ai_icon()
+        self.ai_button.clicked.connect(self.open_ai_completion)
+        button_row.addWidget(self.ai_button)
         button_row.addStretch()
 
         main_layout.addLayout(source_row)
         main_layout.addLayout(translation_row)
         main_layout.addLayout(button_row)
+
+    def _refresh_ai_icon(self) -> None:
+        for name in ("ai.svg", "ai.png"):
+            path = self.path_manager.icon_path(name)
+            if os.path.isfile(path):
+                self.ai_button.setIcon(tinted_icon(path, self.theme_manager.colors["text"])
+                                       if name.endswith(".svg") else QIcon(path))
+                self.ai_button.setIconSize(QSize(17, 17))
+                self.ai_button.setText("")
+                break
+
+    def open_ai_completion(self) -> None:
+        if not self.ai_service.is_configured():
+            return
+        text = self.word_entry.text().strip()
+        if not text:
+            self.word_entry.setFocus()
+            return
+        source, target = self.current_source_lang, self.current_target_lang
+        existing = self.database.get_word_by_text(text, source, target)
+        seed = dict(existing or {"text": text, "meanings": []})
+        last = getattr(self, "_last_translation", None)
+        if last and last[:3] == (text, source, target) and not seed["meanings"]:
+            seed["meanings"] = [{"text": last[3]}]
+        dialog = WordEditDialog(self, self.localization_manager, self.theme_manager.colors,
+                                source, target, seed, self.ai_service, self.language_manager)
+        dialog.word_edit.setReadOnly(True)
+        QTimer.singleShot(0, dialog._generate_ai)
+        if dialog.exec() != WordEditDialog.Accepted:
+            return
+        word_id, created = self.database.save_word(text, source, target, dialog.meaning_texts(),
+                                                    origin="user")
+        if not created:
+            old = [m["text"] for m in self.database.get_meanings(word_id)]
+            if old != dialog.meaning_texts():
+                for meaning in self.database.get_meanings(word_id):
+                    self.database.delete_meaning(meaning["id"])
+                for meaning in dialog.meaning_texts():
+                    self.database.add_meaning(word_id, meaning)
+        self.database.save_details(word_id, *dialog.details())
+        self._refresh_dashboard_dictionary()
 
     def _apply_content_style(self) -> None:
         self.content_widget.setStyleSheet("""
@@ -505,15 +556,17 @@ class DictionaryApp(QWidget):
     def _input_style(self, border_key: str) -> str:
         c = self.theme_manager.colors
         return f"""
-            font-size: 12pt;
-            padding: 6px;
-            border-radius: 4px;
-            border: 1px solid {c[border_key]};
-            background-color: {c['background']};
-            color: {c['text']};
-            min-height: 30px;
-            max-height: 30px;
-            selection-background-color: {c['button_primary']};
+            QLineEdit {{
+                font-size: 10pt;
+                padding: 3px 8px;
+                border-radius: 6px;
+                border: 1px solid {c[border_key]};
+                background-color: {c['surface']};
+                color: {c['text']};
+                min-height: 25px;
+                max-height: 25px;
+                selection-background-color: {c['button_primary']};
+            }}
             QLineEdit:hover {{ border-color: {c['text_hint']}; }}
             QLineEdit:focus {{ border-color: {c['text']}; }}
             QLineEdit:disabled {{ color: {c['muted']}; background-color: {c['track']}; }}
@@ -522,7 +575,7 @@ class DictionaryApp(QWidget):
     def _create_language_button(self, lang_key: str, is_source: bool) -> QPushButton:
         button = QPushButton(lang_key)
         button.setCursor(Qt.PointingHandCursor)
-        button.setFixedSize(52, 44)
+        button.setFixedSize(40, 33)
         button.setStyleSheet(self._language_button_style(is_source))
         if is_source:
             button.pressed.connect(self._on_source_pressed)
@@ -548,14 +601,14 @@ class DictionaryApp(QWidget):
                 background-color: {c['surface']};
                 color: {c['text']};
                 border: 1px solid {c['border']};
-                border-radius: 4px;
+                border-radius: 6px;
                 font-weight: bold;
-                font-size: 10pt;
+                font-size: 9pt;
                 padding: 0px;
-                min-width: 52px;
-                max-width: 52px;
-                min-height: 44px;
-                max-height: 44px;
+                min-width: 40px;
+                max-width: 40px;
+                min-height: 33px;
+                max-height: 33px;
             }}
             QPushButton:hover {{ background-color: {c['track']}; }}
             QPushButton:pressed {{ background-color: {c['border']}; }}
@@ -566,7 +619,7 @@ class DictionaryApp(QWidget):
     def _set_action_icon(self, button: QPushButton, filename: str) -> None:
         color = "#ffffff" if filename == "save.svg" else self.theme_manager.colors["text"]
         button.setIcon(tinted_icon(self.path_manager.icon_path(filename), color))
-        button.setIconSize(QSize(20, 20))
+        button.setIconSize(QSize(17, 17))
         button.setProperty("icon_file", filename)
 
     def _action_button(self, filename: str, color_key: str, tooltip: str) -> QPushButton:
@@ -590,13 +643,12 @@ class DictionaryApp(QWidget):
             background-color: {background};
             color: {text_color};
             border: 1px solid {c['border']};
-            border-radius: 4px;
-            font-size: 14pt;
-            padding: 6px;
-            min-width: 40px;
-            max-width: 40px;
-            min-height: 29px;
-            max-height: 29px;
+            border-radius: 6px;
+            padding: 4px;
+            min-width: 32px;
+            max-width: 32px;
+            min-height: 23px;
+            max-height: 23px;
         }}
         QPushButton:hover {{ background-color: {hover}; }}
         QPushButton:pressed {{ background-color: {pressed}; }}
@@ -609,6 +661,8 @@ class DictionaryApp(QWidget):
     # ------------------------------------------------------------------ #
 
     def on_text_changed(self) -> None:
+        self._last_translation = None
+        self.translation_entry.setToolTip("")
         self.translation_timer.start(TEXT_DELAY)
 
     def translate_word(self) -> None:
@@ -625,15 +679,37 @@ class DictionaryApp(QWidget):
         if result.source_text.strip() != self.word_entry.text().strip():
             return
         if (result.source_lang != self.current_source_lang
-                or result.target_lang != self.current_target_lang):
+                or result.target_lang != self.current_target_lang
+                or result.provider != self.settings_manager.get("translation_provider", "google")):
             return
+        if result.fallback and not self.settings_manager.get("google_fallback_notified", False):
+            self.settings_manager.set("google_fallback_notified", True)
+            self.tray.icon.showMessage(
+                APP_NAME, self.localization_manager.get("TRANSLATION_FALLBACK_NOTICE"),
+                QSystemTrayIcon.Information, 5000)
 
         if result.ok:
+            self._last_translation = (result.source_text.strip(), result.source_lang,
+                                      result.target_lang, result.text)
+            self.translation_entry.setToolTip("")
             self.translation_entry.setText(result.text)
         elif result.error == "empty":
             self.translation_entry.clear()
         else:
-            self.translation_entry.setText(self.localization_manager.get("TRANSLATION_NOT_FOUND"))
+            self._last_translation = None
+            key = {
+                "missing_key": "TRANSLATION_MISSING_KEY",
+                "invalid_key": "TRANSLATION_INVALID_KEY",
+                "offline": "TRANSLATION_OFFLINE",
+                "timeout": "TRANSLATION_TIMEOUT",
+                "quota": "TRANSLATION_QUOTA",
+                "google_limited": "TRANSLATION_GOOGLE_LIMITED",
+                "unsupported": "TRANSLATION_UNSUPPORTED",
+                "too_long": "TRANSLATION_TOO_LONG",
+                "not_found": "TRANSLATION_NOT_FOUND",
+            }.get(result.error, "TRANSLATION_SERVICE_ERROR")
+            self.translation_entry.setText(self.localization_manager.get(key))
+            self.translation_entry.setToolTip(self.localization_manager.get(key))
 
     def detect_language(self, text: str) -> bool:
         """Algılanan dil favorilerde varsa kaynak dili günceller."""
@@ -660,6 +736,9 @@ class DictionaryApp(QWidget):
         if not word_text:
             return
         meaning_text = self.translation_entry.text().strip()
+        last = getattr(self, "_last_translation", None)
+        if not last or last[:3] != (word_text, self.current_source_lang, self.current_target_lang):
+            meaning_text = ""
         if meaning_text == self.localization_manager.get("TRANSLATING"):
             meaning_text = ""
 
@@ -875,6 +954,7 @@ class DictionaryApp(QWidget):
 
     def apply_settings(self, settings: dict) -> None:
         """Persist and apply the settings emitted by the Dashboard."""
+        previous_provider = self.settings_manager.get("translation_provider", "google")
         self.settings_manager.update(settings)
         self.localization_manager.set_language(settings["display_language"])
         self.theme_manager.set_theme_mode(settings["theme_mode"])
@@ -894,6 +974,11 @@ class DictionaryApp(QWidget):
         self._restart_global_shortcut()
         # Rebuild the Dashboard so every page reflects the new theme/language.
         self._rebuild_dashboard()
+        selected_provider = self.settings_manager.get("translation_provider", "google")
+        if previous_provider != selected_provider or selected_provider == "deepl":
+            self._last_translation = None
+            if self.word_entry.text().strip():
+                self.translate_word()
 
     def _rebuild_dashboard(self, page: str = "settings") -> None:
         if self.dashboard_window is None:
@@ -926,6 +1011,9 @@ class DictionaryApp(QWidget):
         self.translation_entry.setStyleSheet(self._input_style("translation_border"))
         self.source_lang_button.setStyleSheet(self._language_button_style(True))
         self.target_lang_button.setStyleSheet(self._language_button_style(False))
+        self.ai_button.setStyleSheet(self._action_button_style("button_dashboard"))
+        self._refresh_ai_icon()
+        self.ai_button.setToolTip(self.localization_manager.get("AI_COMPLETE"))
         for button, key in ((self.pin_button, "button_pin"),
                             (self.dashboard_button, "button_dashboard"),
                             (self.save_button, "button_save"),
@@ -1004,6 +1092,8 @@ class DictionaryApp(QWidget):
         self.hide()
 
     def quit_app(self) -> None:
+        self.ai_service.pool.clear()
+        self.ai_service.pool.waitForDone(2000)
         self.global_shortcuts.cleanup()
         self.translation_service.shutdown()
         if self.dashboard_window is not None:

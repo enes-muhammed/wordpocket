@@ -7,7 +7,7 @@ import sqlite3
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -151,8 +151,8 @@ class QtTests(unittest.TestCase):
             for page in ("overview", "dictionary", "learning", "settings"):
                 dashboard.show_page(page)
                 app.processEvents()
-            self.assertEqual(dashboard.settings_panel.category_list.count(), 5)
-            for row in range(5):
+            self.assertEqual(dashboard.settings_panel.category_list.count(), 7)
+            for row in range(7):
                 dashboard.settings_panel.category_list.setCurrentRow(row)
                 app.processEvents()
             panel = dashboard.settings_panel
@@ -162,9 +162,11 @@ class QtTests(unittest.TestCase):
             for radio in panel.theme_buttons.buttons():
                 if radio.property("theme_value") == "light":
                     radio.setChecked(True)
+            panel.provider_combo.setCurrentIndex(panel.provider_combo.findData("mymemory"))
             panel.restore_clipboard_check.setChecked(False)
             panel._save()
             self.assertEqual(saved[0]["theme_mode"], "light")
+            self.assertEqual(saved[0]["translation_provider"], "mymemory")
             self.assertFalse(saved[0]["restore_clipboard"])
             from learning import ReviewWindow
             review = ReviewWindow(dashboard, main.database, main.language_manager,
@@ -180,6 +182,298 @@ class QtTests(unittest.TestCase):
             main.deleteLater()
             dashboard.deleteLater()
             app.processEvents()
+
+    def test_capture_translation_and_save(self):
+        from PySide6.QtWidgets import QApplication
+        from main_window import DictionaryApp
+        from translator import TranslationResult
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.dict(os.environ, {"LOCALAPPDATA": directory}), \
+             patch.object(DictionaryApp, "_restart_global_shortcut", lambda self: None), \
+             patch.object(DictionaryApp, "show_first_run_wizard", lambda self: None), \
+             patch.object(DictionaryApp, "detect_language", lambda self, text: False):
+            main = DictionaryApp()
+            with patch.object(main.translation_service, "translate_async") as translate:
+                main.show_and_translate("hello")
+                translate.assert_called_once_with("hello", "ENG", "TUR")
+                main._on_translation_finished(TranslationResult("hello", "ENG", "TUR", text="Merhaba"))
+                self.assertEqual(main.translation_entry.text(), "Merhaba")
+                main.save_to_dictionary()
+                word = main.database.get_word_by_text("hello", "ENG", "TUR")
+                self.assertEqual(word["meanings"][0]["text"], "Merhaba")
+            main.hide()
+            main.tray.hide()
+            main.database.close()
+            main.deleteLater()
+            app.processEvents()
+
+
+class AITests(unittest.TestCase):
+    def test_provider_responses_and_errors(self):
+        import requests
+        from ai import AIError, complete
+        response = Mock(status_code=200)
+        response.json.return_value = {"choices": [{"message": {"content": '{"definition":"test"}'}}]}
+        with patch("ai.requests.post", return_value=response):
+            self.assertEqual(complete("openai", "gpt-4o-mini", "test", "prompt"),
+                             '{"definition":"test"}')
+        response.json.return_value = {"candidates": [{"content": {"parts": [{"text": "result"}]}}]}
+        with patch("ai.requests.post", return_value=response):
+            self.assertEqual(complete("gemini", "gemini-2.5-flash", "test", "prompt"), "result")
+        for status in (401, 429, 500):
+            response.status_code = status
+            with patch("ai.requests.post", return_value=response), self.assertRaises(AIError):
+                complete("openai", "gpt-4o-mini", "test", "prompt")
+        with patch("ai.requests.post", side_effect=requests.Timeout), self.assertRaises(AIError):
+            complete("gemini", "gemini-2.5-flash", "test", "prompt")
+
+    def test_existing_database_and_optional_details(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "old.db")
+            db = Database(path)
+            word_id, _ = db.save_word("book", "ENG", "TUR", ["kitap", "defter"])
+            db._conn().execute("DROP TABLE word_details")
+            db._conn().commit()
+            db.close()
+            db = Database(path)
+            word = db.get_word(word_id)
+            self.assertEqual([m["text"] for m in word["meanings"]], ["kitap", "defter"])
+            self.assertEqual(word["definition"], "")
+            self.assertEqual(word["examples"], [])
+            db.save_details(word_id, "Yazılı eser", ["I read a book.", "The book is new."])
+            db.close()
+            db = Database(path)
+            word = db.get_word(word_id)
+            self.assertEqual(word["definition"], "Yazılı eser")
+            self.assertEqual(len(word["examples"]), 2)
+            db.close()
+
+    def test_completion_and_provider_settings(self):
+        from ai import AIError, completion_prompt, parse_completion
+        from settings import SettingsManager
+        prompt = completion_prompt("book", "English", "Türkçe", ["kitap"], "", [],
+                                   ["definition", "examples"])
+        self.assertIn("kitap", prompt)
+        result = parse_completion('{"definition":"Yazılı eser","examples":["A.","B."],'
+                                  '"meanings":["ignored"]}', ["definition", "examples"])
+        self.assertNotIn("meanings", result)
+        with self.assertRaises(AIError):
+            parse_completion('{"examples":["only one"]}', ["examples"])
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "settings.db")
+            db = Database(path)
+            settings = SettingsManager(db)
+            self.assertEqual(settings.get("ai_provider"), "openai")
+            settings.update({"ai_provider": "gemini", "ai_gemini_model": "gemini-2.5-flash"})
+            db.close()
+            db = Database(path)
+            self.assertEqual(SettingsManager(db).get("ai_provider"), "gemini")
+            db.close()
+
+    def test_editable_completion_preserves_existing_fields(self):
+        from PySide6.QtWidgets import QApplication
+        from core import LanguageManager, ThemeManager
+        from dictionary import WordEditDialog
+        from localization import LocalizationManager
+        app = QApplication.instance() or QApplication([])
+        service = Mock()
+        seed = {"text": "book", "meanings": [{"text": "kitap"}],
+                "definition": "Yazılı eser", "examples": ["A book."]}
+        dialog = WordEditDialog(None, LocalizationManager(), ThemeManager("light").colors,
+                                "ENG", "TUR", seed, service, LanguageManager())
+        self.assertFalse(dialog.ai_checks["definition"].isChecked())
+        service.generate.side_effect = lambda *args: args[-1](
+            {"meanings": ["cilt"], "examples": ["A book.", "Read a book."]}, "")
+        dialog._generate_ai()
+        self.assertEqual(dialog.definition_edit.text(), "Yazılı eser")
+        self.assertEqual(dialog.meaning_texts(), ["kitap", "cilt"])
+        self.assertEqual(dialog.details()[1], ["A book.", "Read a book."])
+        dialog.definition_edit.setText("Düzenlenmiş tanım")
+        self.assertEqual(dialog.details()[0], "Düzenlenmiş tanım")
+        dialog.close()
+
+
+class AIButtonTests(unittest.TestCase):
+    def test_unconfigured_buttons_do_nothing(self):
+        from PySide6.QtWidgets import QApplication
+        from main_window import DictionaryApp
+        from dictionary import WordEditDialog
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.dict(os.environ, {"LOCALAPPDATA": directory, "OPENAI_API_KEY": "",
+                                     "GOOGLE_API_KEY": ""}), \
+             patch.object(DictionaryApp, "_restart_global_shortcut", lambda self: None), \
+             patch.object(DictionaryApp, "show_first_run_wizard", lambda self: None):
+            main = DictionaryApp()
+            main.word_entry.setText("book")
+            with patch("main_window.WordEditDialog") as dialog_class, \
+                 patch.object(main.ai_service, "generate") as generate:
+                main.open_ai_completion()
+                dialog_class.assert_not_called()
+                dialog = WordEditDialog(None, main.localization_manager, main.theme_manager.colors,
+                                        "ENG", "TUR", {"text": "book", "meanings": []},
+                                        main.ai_service, main.language_manager)
+                dialog._generate_ai()
+                generate.assert_not_called()
+                self.assertEqual(dialog.ai_status.text(), "")
+                dialog.close()
+            main.tray.hide()
+            main.database.close()
+            main.deleteLater()
+            app.processEvents()
+
+    def test_configured_main_and_dictionary_share_completion(self):
+        from PySide6.QtWidgets import QApplication, QDialog
+        from main_window import DictionaryApp
+        from dictionary import DictionaryWindow, WordEditDialog
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.dict(os.environ, {"LOCALAPPDATA": directory}), \
+             patch.object(DictionaryApp, "_restart_global_shortcut", lambda self: None), \
+             patch.object(DictionaryApp, "show_first_run_wizard", lambda self: None):
+            main = DictionaryApp()
+            main.ai_service.keys["openai"] = "test"
+            def generate(word, source, target, meanings, definition, examples, fields, callback):
+                values = {"meanings": ["ağaç"], "definition": "Odunsu bitki",
+                          "examples": ["The tree is tall.", "A tree grows here."]}
+                callback({key: values[key] for key in fields}, "")
+            def accept_dialog(dialog):
+                dialog._generate_ai()
+                return QDialog.Accepted
+            with patch.object(main.ai_service, "generate", side_effect=generate) as request, \
+                 patch.object(WordEditDialog, "exec", accept_dialog), \
+                 patch("main_window.QTimer.singleShot"):
+                main.word_entry.setText("tree")
+                main.open_ai_completion()
+                word = main.database.get_word_by_text("tree", "ENG", "TUR")
+                self.assertEqual(word["definition"], "Odunsu bitki")
+                main.database.save_details(word["id"], "Mevcut tanım", [])
+                dictionary = DictionaryWindow(main, embedded=True)
+                dictionary.table.setCurrentCell(0, 0)
+                dictionary.edit_word()
+                word = main.database.get_word(word["id"])
+                self.assertEqual(word["definition"], "Mevcut tanım")
+                self.assertEqual(len(word["examples"]), 2)
+                self.assertEqual(request.call_count, 2)
+                dictionary.close()
+            main.tray.hide()
+            main.database.close()
+            main.deleteLater()
+            app.processEvents()
+
+
+class FallbackTests(unittest.TestCase):
+    def test_google_fallback_and_manual_providers(self):
+        from core import LanguageManager
+        from translator import TranslationError, TranslationService
+        with tempfile.TemporaryDirectory() as directory:
+            db = Database(os.path.join(directory, "test.db"))
+            service = TranslationService(db, LanguageManager())
+            results = []
+            service.finished.connect(results.append)
+            with patch.object(service._pool, "start", side_effect=lambda task: task.run()), \
+                 patch("translator.GoogleTranslator.translate") as google, \
+                 patch.object(service.translator, "translate") as memory, \
+                 patch("translator.DeepLTranslator.translate") as deepl:
+                google.return_value = ("Merhaba", [])
+                service.translate_async("hello", "ENG", "TUR")
+                self.assertTrue(results[-1].ok)
+                self.assertFalse(results[-1].fallback)
+                memory.assert_not_called()
+                google.side_effect = TranslationError("google_limited")
+                memory.return_value = ("Kitap", ["Cilt"])
+                service.translate_async("book", "ENG", "TUR")
+                self.assertTrue(results[-1].ok)
+                self.assertTrue(results[-1].fallback)
+                self.assertEqual(results[-1].text, "Kitap")
+                memory.side_effect = TranslationError("offline")
+                service.translate_async("tree", "ENG", "TUR")
+                self.assertEqual(results[-1].error, "offline")
+                db.set_setting("translation_provider", "mymemory")
+                service.translate_async("water", "ENG", "TUR")
+                self.assertFalse(results[-1].fallback)
+                db.set_setting("translation_provider", "deepl")
+                service.deepl_key = "test"
+                deepl.side_effect = TranslationError("quota")
+                service.translate_async("house", "ENG", "TUR")
+                self.assertEqual(results[-1].error, "quota")
+                self.assertFalse(results[-1].fallback)
+            db.close()
+
+    def test_notice_once_across_restart(self):
+        from PySide6.QtWidgets import QApplication
+        from main_window import DictionaryApp
+        from translator import TranslationResult
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.dict(os.environ, {"LOCALAPPDATA": directory}), \
+             patch.object(DictionaryApp, "_restart_global_shortcut", lambda self: None), \
+             patch.object(DictionaryApp, "show_first_run_wizard", lambda self: None):
+            for iteration in range(2):
+                main = DictionaryApp()
+                main.word_entry.setText("hello")
+                result = TranslationResult("hello", "ENG", "TUR", text="Merhaba", fallback=True)
+                with patch.object(main.tray.icon, "showMessage") as notice:
+                    main._on_translation_finished(result)
+                    main._on_translation_finished(result)
+                    self.assertEqual(notice.call_count, 1 if iteration == 0 else 0)
+                main.hide()
+                main.tray.hide()
+                main.database.close()
+                main.deleteLater()
+            app.processEvents()
+
+
+class TranslationTests(unittest.TestCase):
+    def test_provider_requests_and_errors(self):
+        import requests
+        from translator import GoogleTranslator, DeepLTranslator, TranslationError
+        response = Mock(status_code=200)
+        response.json.return_value = [[["Mer", "Hello"], ["haba", " world"]], None, "en"]
+        with patch("translator.requests.get", return_value=response) as request:
+            self.assertEqual(GoogleTranslator().translate("Hello world", "en", "tr")[0],
+                             "Merhaba")
+            self.assertEqual(request.call_args.kwargs["params"]["sl"], "en")
+        response.status_code = 403
+        with patch("translator.requests.post", return_value=response):
+            with self.assertRaises(TranslationError) as error:
+                DeepLTranslator("test").translate("Hello", "EN", "TR")
+            self.assertEqual(error.exception.kind, "invalid_key")
+        with self.assertRaises(TranslationError) as error:
+            DeepLTranslator("").translate("Hello", "EN", "TR")
+        self.assertEqual(error.exception.kind, "missing_key")
+        with patch("translator.requests.get", side_effect=requests.Timeout):
+            with self.assertRaises(TranslationError) as error:
+                GoogleTranslator().translate("Hello", "en", "tr")
+            self.assertEqual(error.exception.kind, "timeout")
+        response.status_code = 429
+        with patch("translator.requests.get", return_value=response):
+            with self.assertRaises(TranslationError) as error:
+                GoogleTranslator().translate("Hello", "en", "tr")
+            self.assertEqual(error.exception.kind, "google_limited")
+        response.status_code = 403
+        with patch("translator.requests.get", return_value=response):
+            with self.assertRaises(TranslationError) as error:
+                GoogleTranslator().translate("Hello", "en", "tr")
+            self.assertEqual(error.exception.kind, "service")
+
+    def test_provider_default_persistence_and_cache(self):
+        from core import LanguageManager
+        from settings import SettingsManager
+        from translator import TranslationService, _cache_key
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "test.db")
+            db = Database(path)
+            self.assertEqual(SettingsManager(db).get("translation_provider"), "google")
+            db.set_setting("translation_provider", "deepl")
+            db.close()
+            db = Database(path)
+            self.assertEqual(SettingsManager(db).get("translation_provider"), "deepl")
+            service = TranslationService(db, LanguageManager())
+            self.assertEqual(service.translate_async("hello", "ENG", "TUR").error, "missing_key")
+            self.assertNotEqual(_cache_key("google", "hello"), _cache_key("mymemory", "hello"))
+            db.close()
 
 
 if __name__ == "__main__":

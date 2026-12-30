@@ -351,9 +351,23 @@ class Database:
     def _word_dict(self, row: sqlite3.Row) -> dict:
         word = dict(row)
         word["meanings"] = self.get_meanings(word["id"])
+        details = self._conn().execute(
+            "SELECT definition, examples FROM word_details WHERE word_id=?", (word["id"],)
+        ).fetchone()
+        word["definition"] = details["definition"] if details else ""
+        word["examples"] = json.loads(details["examples"]) if details else []
         progress = self.get_progress(word["id"])
         word.update(progress)
         return word
+
+    def save_details(self, word_id: int, definition: str = "", examples=()) -> None:
+        examples = [str(item).strip() for item in examples if str(item).strip()][:2]
+        self._execute(
+            "INSERT INTO word_details(word_id, definition, examples) VALUES(?, ?, ?) "
+            "ON CONFLICT(word_id) DO UPDATE SET definition=excluded.definition, examples=excluded.examples",
+            (word_id, str(definition).strip(), json.dumps(examples, ensure_ascii=False)),
+        )
+        self._touch_word(word_id)
 
     def list_words(self, source: str, target: str, search: str | None = None,
                    status: str | None = None, sort: str = "added_desc") -> list[dict]:
@@ -625,6 +639,12 @@ CREATE TABLE IF NOT EXISTS words (
 );
 CREATE INDEX IF NOT EXISTS idx_words_pair ON words(source_lang, target_lang);
 CREATE INDEX IF NOT EXISTS idx_words_status ON words(status);
+
+CREATE TABLE IF NOT EXISTS word_details (
+    word_id INTEGER PRIMARY KEY REFERENCES words(id) ON DELETE CASCADE,
+    definition TEXT NOT NULL DEFAULT '',
+    examples TEXT NOT NULL DEFAULT '[]'
+);
 
 CREATE TABLE IF NOT EXISTS meanings (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,

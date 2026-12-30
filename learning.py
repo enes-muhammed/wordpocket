@@ -371,13 +371,27 @@ class ReviewWindow(QDialog):
 
 
 def _review_qss(colors: dict) -> str:
+    rating_styles = ""
+    for name in ("Danger", "Warning", "Success"):
+        key = name.lower()
+        rating_styles += f"""
+            QPushButton#{name} {{
+                background: {colors[f'rating_{key}_bg']};
+                color: {colors[f'rating_{key}_text']};
+                border: 1px solid {colors['border']};
+            }}
+            QPushButton#{name}:hover, QPushButton#{name}:focus {{
+                border-color: {colors[f'rating_{key}_text']};
+            }}
+            QPushButton#{name}:pressed {{ background: {colors['track']}; }}
+        """
     return f"""
         QDialog {{ background-color: {colors['background']}; color: {colors['text']}; }}
         QLabel {{ color: {colors['text']}; background: transparent; }}
         QFrame#ReviewCard {{
             background-color: {colors['surface']};
             border: 1px solid {colors['border']};
-            border-radius: 4px;
+            border-radius: 8px;
         }}
         QPushButton {{ border: 1px solid {colors['border']}; border-radius: 4px; padding: 8px 16px;
                        color: #FFFFFF; background-color: {colors['button_primary']}; }}
@@ -386,9 +400,5 @@ def _review_qss(colors: dict) -> str:
         QPushButton:pressed {{ background-color: {colors['button_primary_pressed']}; }}
         QPushButton:focus {{ border: 1px solid {colors['text']}; }}
         QPushButton#Primary:hover {{ background-color: {colors['button_primary_hover']}; }}
-        QPushButton#Danger, QPushButton#Warning, QPushButton#Success {{
-            background-color: {colors['surface']}; color: {colors['text']}; }}
-        QPushButton#Danger:hover, QPushButton#Warning:hover, QPushButton#Success:hover {{
-            background-color: {colors['track']}; }}
         QPushButton#Primary {{ background-color: {colors['button_primary']}; }}
-    """
+    """ + rating_styles

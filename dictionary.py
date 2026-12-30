@@ -10,9 +10,10 @@ from __future__ import annotations
 import os
 from datetime import datetime
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (
     QGridLayout,
+    QCheckBox,
     QComboBox,
     QDialog,
     QDialogButtonBox,
@@ -23,6 +24,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QListWidget,
     QListWidgetItem,
+    QPushButton,
     QStackedWidget,
     QTableWidget,
     QTableWidgetItem,
@@ -84,13 +86,16 @@ class WordEditDialog(QDialog):
     """Add or edit a word together with its meanings."""
 
     def __init__(self, parent, localization, colors: dict, source_lang: str,
-                 target_lang: str, word: dict | None = None) -> None:
+                 target_lang: str, word: dict | None = None, ai_service=None,
+                 language_manager=None) -> None:
         super().__init__(parent)
         self.loc = localization
         self.colors = colors
         self.source_lang = source_lang
         self.target_lang = target_lang
         self.word = word
+        self.ai_service = ai_service
+        self.language_manager = language_manager
 
         self.setWindowTitle(self.loc.get("EDIT_WORD") if word else self.loc.get("ADD_WORD"))
         self.setMinimumWidth(440)
@@ -114,6 +119,38 @@ class WordEditDialog(QDialog):
             for meaning in word.get("meanings", []):
                 self._add_item(meaning["text"])
 
+        layout.addWidget(QLabel(self.loc.get("DEFINITION_LABEL")))
+        self.definition_edit = QLineEdit((word or {}).get("definition", ""))
+        layout.addWidget(self.definition_edit)
+        layout.addWidget(QLabel(self.loc.get("EXAMPLES_LABEL")))
+        examples = (word or {}).get("examples", [])
+        self.example_edits = []
+        for index in range(2):
+            edit = QLineEdit(examples[index] if index < len(examples) else "")
+            layout.addWidget(edit)
+            self.example_edits.append(edit)
+
+        if ai_service:
+            self.ai_checks = {}
+            for key, label, missing in (
+                ("meanings", "MEANINGS_LABEL", self.meanings_list.count() < 2),
+                ("definition", "DEFINITION_LABEL", not self.definition_edit.text()),
+                ("examples", "EXAMPLES_LABEL", not all(e.text() for e in self.example_edits)),
+            ):
+                check = QCheckBox(self.loc.get(label))
+                check.setChecked(missing)
+                self.ai_checks[key] = check
+            choices = QHBoxLayout()
+            for check in self.ai_checks.values():
+                choices.addWidget(check)
+            layout.addLayout(choices)
+            self.ai_button = QPushButton(self.loc.get("AI_GENERATE"))
+            self.ai_button.clicked.connect(self._generate_ai)
+            layout.addWidget(self.ai_button)
+            self.ai_status = QLabel("")
+            self.ai_status.setWordWrap(True)
+            layout.addWidget(self.ai_status)
+
         button_row = QHBoxLayout()
         add_button = make_button(self.loc.get("MEANING_ADD"), colors, "ghost")
         remove_button = make_button(self.loc.get("MEANING_REMOVE"), colors, "ghost")
@@ -125,6 +162,7 @@ class WordEditDialog(QDialog):
         layout.addLayout(button_row)
 
         buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        self.buttons = buttons
         buttons.button(QDialogButtonBox.Ok).setText(self.loc.get("SAVE"))
         buttons.button(QDialogButtonBox.Cancel).setText(self.loc.get("CANCEL"))
         buttons.accepted.connect(self._on_accept)
@@ -162,6 +200,71 @@ class WordEditDialog(QDialog):
             if text:
                 result.append(text)
         return result
+
+    def details(self):
+        return self.definition_edit.text().strip(), [
+            edit.text().strip() for edit in self.example_edits if edit.text().strip()
+        ]
+
+    def _generate_ai(self):
+        if not self.ai_service or not self.ai_service.is_configured():
+            return
+        fields = [key for key, check in self.ai_checks.items() if check.isChecked()]
+        word = self.word_text()
+        if not word or not fields:
+            self.ai_status.setText(self.loc.get("AI_SELECT_FIELDS"))
+            return
+        definition, examples = self.details()
+        self._ai_original_examples = examples
+        self.ai_button.setEnabled(False)
+        self.word_edit.setEnabled(False)
+        self.meanings_list.setEnabled(False)
+        self.definition_edit.setEnabled(False)
+        for edit in self.example_edits:
+            edit.setEnabled(False)
+        for check in self.ai_checks.values():
+            check.setEnabled(False)
+        self.buttons.setEnabled(False)
+        self.ai_status.setText(self.loc.get("AI_WORKING"))
+        self._ai_fields = fields
+        try:
+            self.ai_service.generate(
+                word, self.language_manager.name(self.source_lang),
+                self.language_manager.name(self.target_lang), self.meaning_texts(),
+                definition, examples, fields, self._ai_finished)
+        except Exception as exc:
+            from ai import AIError
+            self._ai_finished(None, str(exc) if isinstance(exc, AIError) else self.loc.get("AI_FAILED"))
+
+    def _ai_finished(self, result, error):
+        self.ai_button.setEnabled(True)
+        self.word_edit.setEnabled(True)
+        self.meanings_list.setEnabled(True)
+        self.definition_edit.setEnabled(True)
+        for edit in self.example_edits:
+            edit.setEnabled(True)
+        for check in self.ai_checks.values():
+            check.setEnabled(True)
+        self.buttons.setEnabled(True)
+        if error:
+            self.ai_status.setText(error)
+            return
+        if "meanings" in self._ai_fields and "meanings" in result:
+            from database import normalize
+            seen = {normalize(m) for m in self.meaning_texts()}
+            for meaning in result["meanings"]:
+                if normalize(meaning) not in seen:
+                    self._add_item(meaning)
+                    seen.add(normalize(meaning))
+        if "definition" in self._ai_fields and "definition" in result:
+            self.definition_edit.setText(result["definition"])
+        if "examples" in self._ai_fields and "examples" in result:
+            examples = result["examples"]
+            if len(self._ai_original_examples) < 2:
+                examples = list(dict.fromkeys(self._ai_original_examples + examples))[:2]
+            for index, edit in enumerate(self.example_edits):
+                edit.setText(examples[index] if index < len(examples) else "")
+        self.ai_status.setText(self.loc.get("AI_REVIEW"))
 
 
 class DictionaryWindow(QWidget):
@@ -366,6 +469,8 @@ class DictionaryWindow(QWidget):
         word_id, created = self.database.save_word(
             dialog.word_text(), source, target, dialog.meaning_texts(), origin=ORIGIN_USER
         )
+        if created:
+            self.database.save_details(word_id, *dialog.details())
         if not created:
             info(self, self.loc.get("INFO"), self.loc.get("WORD_ALREADY_EXISTS"))
         self.reload()
@@ -378,7 +483,8 @@ class DictionaryWindow(QWidget):
         if not word:
             return
         dialog = WordEditDialog(self, self.loc, self.colors,
-                                word["source_lang"], word["target_lang"], word=word)
+                                word["source_lang"], word["target_lang"], word=word,
+                                ai_service=self.app.ai_service, language_manager=self.language_manager)
         if dialog.exec() != QDialog.Accepted:
             return
 
@@ -388,6 +494,7 @@ class DictionaryWindow(QWidget):
             self.database.delete_meaning(meaning["id"])
         for index, text in enumerate(dialog.meaning_texts()):
             self.database.add_meaning(word_id, text, origin=ORIGIN_USER)
+        self.database.save_details(word_id, *dialog.details())
         info(self, self.loc.get("SUCCESS"), self.loc.get("WORD_SAVED"))
         self.reload()
 

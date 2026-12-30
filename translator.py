@@ -16,8 +16,24 @@ from html.parser import HTMLParser
 import requests
 from PySide6.QtCore import QObject, QRunnable, QThreadPool, Signal
 
-from core import MYMEMORY_ENDPOINT, TRANSLATION_PROVIDER, CAPITALIZE
+from core import MYMEMORY_ENDPOINT, CAPITALIZE, LANGUAGES
 from database import normalize
+
+PROVIDERS = ("google", "mymemory", "deepl")
+PROVIDER_NAMES = {"google": "Google Translate", "mymemory": "MyMemory", "deepl": "DeepL"}
+GOOGLE_URL = "https://translate.googleapis.com/translate_a/single"
+DEEPL_URLS = ("https://api-free.deepl.com/v2/translate", "https://api.deepl.com/v2/translate")
+
+# Internal language identifiers remain stable. Each provider gets its own codes.
+GOOGLE_CODES = {key: lang.code for key, lang in LANGUAGES.items()}
+GOOGLE_CODES.update(HEB="he", FIL="fil", CMN="zh-CN")
+MYMEMORY_CODES = {key: lang.code for key, lang in LANGUAGES.items()}
+DEEPL_CODES = dict(ARA="AR", BUL="BG", CES="CS", DAN="DA", NLD="NL", ENG="EN",
+                   FIN="FI", FRE="FR", GER="DE", ELL="EL", HEB="HE", HUN="HU",
+                   IND="ID", ITA="IT", JPN="JA", KOR="KO", NOR="NB", POL="PL",
+                   POR="PT", RON="RO", RUS="RU", SLK="SK", SPA="ES", SWE="SV",
+                   THA="TH", TUR="TR", UKR="UK", VIE="VI", CMN="ZH")
+PROVIDER_CODES = {"google": GOOGLE_CODES, "mymemory": MYMEMORY_CODES, "deepl": DEEPL_CODES}
 
 # Maximum characters accepted by a single MyMemory request.
 MAX_QUERY_LENGTH = 480
@@ -125,9 +141,10 @@ class TranslationResult:
     target_lang: str
     text: str = ""
     alternatives: list[str] = field(default_factory=list)
-    provider: str = TRANSLATION_PROVIDER
+    provider: str = "google"
     cached: bool = False
     error: str | None = None
+    fallback: bool = False
 
     @property
     def ok(self) -> bool:
@@ -215,32 +232,124 @@ class MyMemoryTranslator:
         return alternatives
 
 
+def _check_response(response) -> None:
+    if response.status_code in (401, 403):
+        raise TranslationError("invalid_key")
+    if response.status_code in (429, 456):
+        raise TranslationError("quota")
+    if response.status_code != 200:
+        raise TranslationError("service")
+
+
+class GoogleTranslator:
+    """Google's keyless translation endpoint, as used by Lingueez."""
+
+    def translate(self, text, source_code, target_code):
+        try:
+            response = requests.get(
+                GOOGLE_URL, params={"client": "gtx", "sl": source_code or "auto",
+                                    "tl": target_code, "dt": "t", "q": text},
+                headers={"User-Agent": "Mozilla/5.0"}, timeout=15)
+        except requests.Timeout as exc:
+            raise TranslationError("timeout") from exc
+        except requests.RequestException as exc:
+            raise TranslationError("offline") from exc
+        # Google does not use a DeepL API key. Its 403 response must not be
+        # classified as an invalid key, and 429 may be a network restriction.
+        if response.status_code == 429:
+            raise TranslationError("google_limited")
+        if response.status_code != 200:
+            raise TranslationError("service")
+        try:
+            payload = response.json()
+            translated = "".join(segment[0] for segment in payload[0]
+                                 if segment and isinstance(segment[0], str))
+        except (ValueError, TypeError, IndexError, KeyError) as exc:
+            raise TranslationError("invalid") from exc
+        if not translated.strip():
+            raise TranslationError("not_found")
+        return _capitalize(normalize_translation_output(translated)), []
+
+
+class DeepLTranslator:
+    def __init__(self, api_key, api_type="free"):
+        self.api_key = api_key
+        self.url = DEEPL_URLS[0 if api_type == "free" else 1]
+
+    def translate(self, text, source_code, target_code):
+        if not self.api_key:
+            raise TranslationError("missing_key")
+        data = {"text": text, "target_lang": target_code}
+        if source_code:
+            data["source_lang"] = source_code.split("-")[0]
+        try:
+            response = requests.post(self.url, data=data,
+                                     headers={"Authorization": f"DeepL-Auth-Key {self.api_key}"},
+                                     timeout=30)
+        except requests.Timeout as exc:
+            raise TranslationError("timeout") from exc
+        except requests.RequestException as exc:
+            raise TranslationError("offline") from exc
+        _check_response(response)
+        try:
+            translated = response.json()["translations"][0]["text"]
+            if not isinstance(translated, str) or not translated.strip():
+                raise ValueError
+        except (ValueError, TypeError, IndexError, KeyError) as exc:
+            raise TranslationError("invalid") from exc
+        return _capitalize(normalize_translation_output(translated)), []
+
+
+def _cache_key(provider, text):
+    # Existing unprefixed entries belong to the original MyMemory provider.
+    return normalize(text) if provider == "mymemory" else f"{provider}:{normalize(text)}"
+
+
 class _WorkerSignals(QObject):
     finished = Signal(object)
 
 
 class _TranslateTask(QRunnable):
     def __init__(self, translator: MyMemoryTranslator, database, result: TranslationResult,
-                 source_code: str, target_code: str) -> None:
+                 source_code: str, target_code: str, fallback_translator=None) -> None:
         super().__init__()
         self.translator = translator
         self.database = database
         self.result = result
         self.source_code = source_code
         self.target_code = target_code
+        self.fallback_translator = fallback_translator
         self.signals = _WorkerSignals()
 
     def run(self) -> None:  # executes on a thread-pool thread
         try:
-            primary, alternatives = self.translator.translate(
-                self.result.source_text, self.source_code, self.target_code
-            )
+            cache_provider = self.result.provider
+            try:
+                primary, alternatives = self.translator.translate(
+                    self.result.source_text, self.source_code, self.target_code
+                )
+            except TranslationError:
+                if self.result.provider != "google" or self.fallback_translator is None:
+                    raise
+                self.result.fallback = True
+                cache_provider = "mymemory"
+                source = MYMEMORY_CODES.get(self.result.source_lang)
+                target = MYMEMORY_CODES.get(self.result.target_lang)
+                if not source or not target:
+                    raise TranslationError("unsupported")
+                cached = self.database.get_cached(self.result.source_lang, self.result.target_lang,
+                                                  _cache_key(cache_provider, self.result.source_text))
+                if cached and cached.get("translation"):
+                    primary, alternatives = cached["translation"], cached["alternatives"]
+                else:
+                    primary, alternatives = self.fallback_translator.translate(
+                        self.result.source_text, source, target)
             self.result.text = primary
             self.result.alternatives = alternatives
             self.database.set_cached(
                 self.result.source_lang, self.result.target_lang,
-                normalize(self.result.source_text), self.result.source_text,
-                primary, alternatives, TRANSLATION_PROVIDER,
+                _cache_key(cache_provider, self.result.source_text), self.result.source_text,
+                primary, alternatives, cache_provider,
             )
         except TranslationError as exc:
             self.result.error = exc.kind
@@ -261,6 +370,7 @@ class TranslationService(QObject):
         self.database = database
         self.language_manager = language_manager
         self.translator = MyMemoryTranslator()
+        self.deepl_key = ""
         self._pool = QThreadPool(self)
         self._pool.setMaxThreadCount(4)
 
@@ -279,14 +389,24 @@ class TranslationService(QObject):
             self.finished.emit(result)
             return result
 
-        source_code = self.language_manager.code_for(source_lang)
-        target_code = self.language_manager.code_for(target_lang)
+        provider = self.database.get_setting("translation_provider", "google")
+        if provider not in PROVIDERS:
+            provider = "google"
+        result.provider = provider
+        codes = PROVIDER_CODES[provider]
+        source_code = codes.get(source_lang)
+        target_code = codes.get(target_lang)
         if not source_code or not target_code:
             result.error = "unsupported"
             self.finished.emit(result)
             return result
 
-        cached = self.database.get_cached(source_lang, target_lang, normalize(text))
+        if provider == "deepl" and not self.deepl_key:
+            result.error = "missing_key"
+            self.finished.emit(result)
+            return result
+
+        cached = self.database.get_cached(source_lang, target_lang, _cache_key(provider, text))
         if cached and cached.get("translation"):
             result.text = _capitalize(normalize_translation_output(cached["translation"]))
             result.alternatives = [
@@ -296,7 +416,13 @@ class TranslationService(QObject):
             self.finished.emit(result)
             return result
 
-        task = _TranslateTask(self.translator, self.database, result, source_code, target_code)
+        translator = self.translator
+        if provider == "google":
+            translator = GoogleTranslator()
+        elif provider == "deepl":
+            translator = DeepLTranslator(self.deepl_key, self.database.get_setting("deepl_api_type", "free"))
+        task = _TranslateTask(translator, self.database, result, source_code, target_code,
+                              self.translator if provider == "google" else None)
         task.signals.finished.connect(self.finished)
         self._pool.start(task)
         return result

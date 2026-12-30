@@ -376,16 +376,20 @@ _LIGHT_COLORS = {
 }
 
 def _neutral_palette(dark: bool) -> dict:
-    """Shared neutral tokens for both desktop themes."""
+    """Shared slate and blue tokens for both desktop themes."""
     base = dict(_DARK_COLORS if dark else _LIGHT_COLORS)
     if dark:
-        background, surface, border, text, hint = "#171717", "#222222", "#383838", "#eeeeee", "#aaaaaa"
-        primary, hover, pressed = "#494949", "#585858", "#363636"
-        side, selected, track = "#1b1b1b", "#383838", "#303030"
+        background, surface, border, text, hint = "#202632", "#293241", "#425064", "#e6edf6", "#a9b8cb"
+        primary, hover, pressed = "#4269ae", "#507bc5", "#355792"
+        side, selected, track = "#242c39", "#3e5680", "#333e50"
+        input_border, translation_border = "#50617a", "#526b83"
+        save, save_hover, save_pressed = "#416da9", "#507ebc", "#35598c"
     else:
-        background, surface, border, text, hint = "#f2f2f2", "#ffffff", "#d8d8d8", "#202020", "#606060"
-        primary, hover, pressed = "#303030", "#454545", "#202020"
-        side, selected, track = "#e9e9e9", "#303030", "#dedede"
+        background, surface, border, text, hint = "#edf2f8", "#f9fbff", "#cbd6e4", "#26364b", "#53667d"
+        primary, hover, pressed = "#4268aa", "#365b9b", "#2c4c86"
+        side, selected, track = "#e5edf6", "#4268aa", "#dce6f2"
+        input_border, translation_border = "#bdcde1", "#b7cddd"
+        save, save_hover, save_pressed = "#3868a3", "#305b91", "#274b79"
     base.update(
         background=background, surface=surface, border=border, divider=border,
         text=text, text_hint=hint, text_hint_italic=hint, muted=hint,
@@ -394,14 +398,24 @@ def _neutral_palette(dark: bool) -> dict:
         menu_item_hover=track, list_selected_bg=selected,
         list_selected_text="#ffffff", sidebar_bg=side, sidebar_text=hint,
         sidebar_hover=track, sidebar_selected=selected, sidebar_selected_text="#ffffff",
-        card_bg=surface, accent=primary, accent_soft=track,
-        input_border=border, translation_border=border,
+        card_bg=surface, accent=primary, accent_soft=track, button_primary_text="#ffffff",
+        input_border=input_border, translation_border=translation_border,
     )
     for key in ("button_primary", "button_source", "button_target", "button_save",
                 "button_table", "button_settings", "button_pin", "button_dashboard"):
         base[key] = primary
         base[key + "_hover"] = hover
         base[key + "_pressed"] = pressed
+    base.update(button_save=save, button_save_hover=save_hover,
+                button_save_pressed=save_pressed)
+    base.update(
+        rating_danger_bg="#432d38" if dark else "#fbe9ec",
+        rating_danger_text="#ffb7c1" if dark else "#98394c",
+        rating_warning_bg="#40382d" if dark else "#fff1d9",
+        rating_warning_text="#f3ce91" if dark else "#80571c",
+        rating_success_bg="#293e39" if dark else "#e2f3ea",
+        rating_success_text="#a3dec1" if dark else "#286345",
+    )
     return base
 
 

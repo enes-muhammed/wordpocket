@@ -28,6 +28,8 @@ from PySide6.QtWidgets import (
 
 from core import HELP_URL
 from localization import DEFAULT_LANGUAGE
+from translator import PROVIDERS, PROVIDER_NAMES
+from ai import MODELS, PROVIDER_LABELS
 from ui_components import (
     HintLabel,
     PageHeader,
@@ -48,6 +50,11 @@ DEFAULT_SETTINGS: dict = {
     "global_translate_shortcut": "Ctrl+Alt+T",
     "restore_clipboard": True,
     "first_run_completed": False,
+    "translation_provider": "google",
+    "deepl_api_type": "free",
+    "ai_provider": "openai",
+    "ai_openai_model": "gpt-4o-mini",
+    "ai_gemini_model": "gemini-2.5-flash",
 }
 
 
@@ -123,6 +130,8 @@ class SettingsPanel(QWidget):
 
         pages = []
         pages.append((self._build_display_tab(), self.localization.get("DISPLAY_THEME_TAB")))
+        pages.append((self._build_translation_tab(), self.localization.get("TRANSLATION_SETTINGS")))
+        pages.append((self._build_ai_tab(), self.localization.get("AI_SETTINGS")))
         pages.append((
             self._build_language_tab(
                 self.localization.get("SOURCE_LANGUAGES_TAB"),
@@ -210,6 +219,72 @@ class SettingsPanel(QWidget):
             self.theme_buttons.addButton(radio)
             theme_layout.addWidget(radio)
         layout.addWidget(theme_group)
+        layout.addStretch()
+        return tab
+
+    def _build_translation_tab(self) -> QWidget:
+        tab = QWidget()
+        layout = QVBoxLayout(tab)
+        group = QGroupBox(self.localization.get("TRANSLATION_SETTINGS"))
+        form = QFormLayout(group)
+        self.provider_combo = QComboBox()
+        for provider in PROVIDERS:
+            self.provider_combo.addItem(PROVIDER_NAMES[provider], provider)
+        self.provider_combo.setCurrentIndex(max(0, self.provider_combo.findData(
+            self.settings.get("translation_provider", "google"))))
+        form.addRow(self.localization.get("TRANSLATION_PROVIDER"), self.provider_combo)
+        self.deepl_fields = QWidget()
+        fields = QFormLayout(self.deepl_fields)
+        fields.setContentsMargins(0, 0, 0, 0)
+        self.deepl_key_edit = QLineEdit(self.app.translation_service.deepl_key)
+        self.deepl_key_edit.setEchoMode(QLineEdit.Password)
+        fields.addRow(self.localization.get("DEEPL_KEY"), self.deepl_key_edit)
+        self.deepl_type = QComboBox()
+        self.deepl_type.addItem("DeepL API Free", "free")
+        self.deepl_type.addItem("DeepL API Pro", "pro")
+        self.deepl_type.setCurrentIndex(max(0, self.deepl_type.findData(
+            self.settings.get("deepl_api_type", "free"))))
+        fields.addRow(self.localization.get("DEEPL_PLAN"), self.deepl_type)
+        fields.addRow(HintLabel(self.localization.get("DEEPL_KEY_SESSION"), self.colors))
+        self.deepl_warning = HintLabel(self.localization.get("TRANSLATION_MISSING_KEY"), self.colors)
+        fields.addRow(self.deepl_warning)
+        form.addRow(self.deepl_fields)
+        def update_fields():
+            self.deepl_fields.setVisible(self.provider_combo.currentData() == "deepl")
+            self.deepl_warning.setVisible(not self.deepl_key_edit.text().strip())
+        self.provider_combo.currentIndexChanged.connect(update_fields)
+        self.deepl_key_edit.textChanged.connect(update_fields)
+        update_fields()
+        layout.addWidget(group)
+        layout.addStretch()
+        return tab
+
+    def _build_ai_tab(self) -> QWidget:
+        tab = QWidget()
+        layout = QVBoxLayout(tab)
+        group = QGroupBox(self.localization.get("AI_SETTINGS"))
+        form = QFormLayout(group)
+        self.ai_provider_combo = QComboBox()
+        for provider in MODELS:
+            self.ai_provider_combo.addItem(PROVIDER_LABELS[provider], provider)
+        self.ai_provider_combo.setCurrentIndex(max(0, self.ai_provider_combo.findData(
+            self.settings.get("ai_provider", "openai"))))
+        form.addRow(self.localization.get("TRANSLATION_PROVIDER"), self.ai_provider_combo)
+        self.ai_models = {}
+        self.ai_keys = {}
+        for provider, models in MODELS.items():
+            model = QComboBox()
+            model.setEditable(True)
+            model.addItems(models)
+            model.setCurrentText(self.settings.get(f"ai_{provider}_model", models[0]))
+            self.ai_models[provider] = model
+            form.addRow(f"{PROVIDER_LABELS[provider]} · {self.localization.get('AI_MODEL')}", model)
+            key = QLineEdit(self.app.ai_service.keys[provider])
+            key.setEchoMode(QLineEdit.Password)
+            self.ai_keys[provider] = key
+            form.addRow(f"{PROVIDER_LABELS[provider]} · API key", key)
+        form.addRow(HintLabel(self.localization.get("AI_KEY_SESSION"), self.colors))
+        layout.addWidget(group)
         layout.addStretch()
         return tab
 
@@ -397,6 +472,9 @@ class SettingsPanel(QWidget):
             warn(self, self.localization.get("WARNING"),
                  self.localization.get("SELECT_LANGUAGES_WARNING"))
             return
+        self.app.translation_service.deepl_key = self.deepl_key_edit.text().strip()
+        for provider, edit in self.ai_keys.items():
+            self.app.ai_service.keys[provider] = edit.text().strip()
         self.settings_saved.emit(settings)
 
     def result_settings(self) -> dict:
@@ -412,6 +490,11 @@ class SettingsPanel(QWidget):
                 break
 
         return {
+            "ai_provider": self.ai_provider_combo.currentData(),
+            **{f"ai_{provider}_model": model.currentText().strip() or MODELS[provider][0]
+               for provider, model in self.ai_models.items()},
+            "translation_provider": self.provider_combo.currentData(),
+            "deepl_api_type": self.deepl_type.currentData(),
             "theme_mode": theme,
             "display_language": self.display_language_combo.currentData(),
             "source_favorite_languages": source_order,
