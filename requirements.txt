@@ -7,7 +7,7 @@ pynput>=1.7
 pyperclip>=1.8
 langid>=1.1.6
 
-# Optional dependency: PDF export of the personal dictionary
+# Optional dependency: PDF export of the personal dictionary.
 # When these are missing the application still runs; the "Export PDF"
 # button is simply disabled.
 reportlab>=4.0
