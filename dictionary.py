@@ -10,20 +10,24 @@ from __future__ import annotations
 import os
 from datetime import datetime
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import Qt, QTimer, QSize, QItemSelectionModel
+from PySide6.QtGui import QGuiApplication, QIcon
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QGridLayout,
     QCheckBox,
     QComboBox,
     QDialog,
     QDialogButtonBox,
     QFileDialog,
+    QFrame,
     QHBoxLayout,
     QHeaderView,
     QLabel,
     QLineEdit,
     QListWidget,
     QListWidgetItem,
+    QMenu,
     QPushButton,
     QStackedWidget,
     QTableWidget,
@@ -42,6 +46,7 @@ from database import (
 from learning import format_due
 from ui_components import (
     EmptyState,
+    dashboard_qss,
     configure_table,
     confirm,
     error,
@@ -56,6 +61,28 @@ STATUS_KEYS = {
     STATUS_REVIEW: "STATUS_REVIEW",
     STATUS_MASTERED: "STATUS_MASTERED",
 }
+
+
+class WordListTable(QTableWidget):
+    """Row-oriented table with click-to-clear selection behavior."""
+
+    def mousePressEvent(self, event) -> None:
+        index = self.indexAt(event.position().toPoint())
+        selection = self.selectionModel()
+        if (event.button() == Qt.LeftButton and event.modifiers() == Qt.NoModifier
+                and index.isValid() and selection is not None):
+            selected = selection.selectedRows()
+            if len(selected) == 1 and selected[0].row() == index.row():
+                self.clearSelection()
+                event.accept()
+                return
+        super().mousePressEvent(event)
+
+    def mouseDoubleClickEvent(self, event) -> None:
+        index = self.indexAt(event.position().toPoint())
+        if index.isValid() and not self.selectionModel().selectedRows():
+            self.selectRow(index.row())
+        super().mouseDoubleClickEvent(event)
 
 # Reuse the reportlab-based exporter from the original application when the
 # optional dependency is installed.
@@ -288,7 +315,7 @@ class DictionaryWindow(QWidget):
             self.setWindowTitle(self.loc.get("DICTIONARY_TITLE"))
             self.setWindowIcon(app.windowIcon())
             self.resize(880, 600)
-            self.setStyleSheet(window_qss(self.colors))
+            self.setStyleSheet(window_qss(self.colors) + dashboard_qss(self.colors))
 
         self._build_ui()
         self.reload()
@@ -319,6 +346,11 @@ class DictionaryWindow(QWidget):
         self.search_edit = QLineEdit()
         self.search_edit.setPlaceholderText(self.loc.get("SEARCH_PLACEHOLDER"))
         self.search_edit.textChanged.connect(self.reload)
+        self.favorites_button = QPushButton(self.loc.get("FAVORITES"))
+        self.favorites_button.setCheckable(True)
+        self.favorites_button.setCursor(Qt.PointingHandCursor)
+        self.favorites_button.setObjectName("FavoriteFilter")
+        self.favorites_button.toggled.connect(self.reload)
 
         self.status_combo = QComboBox()
         self.status_combo.addItem(self.loc.get("FILTER_ALL"), "")
@@ -337,7 +369,8 @@ class DictionaryWindow(QWidget):
         filters.addWidget(QLabel(self.loc.get("LANGUAGE_PAIR")), 0, 0)
         filters.addWidget(self.source_combo, 0, 1)
         filters.addWidget(self.target_combo, 0, 2)
-        filters.addWidget(self.search_edit, 0, 3, 1, 3)
+        filters.addWidget(self.favorites_button, 0, 3)
+        filters.addWidget(self.search_edit, 0, 4, 1, 2)
         filters.addWidget(QLabel(self.loc.get("FILTER_STATUS")), 1, 0)
         filters.addWidget(self.status_combo, 1, 1, 1, 2)
         filters.addWidget(QLabel(self.loc.get("SORT_BY")), 1, 3)
@@ -346,13 +379,15 @@ class DictionaryWindow(QWidget):
         layout.addLayout(filters)
 
         self.stack = QStackedWidget()
-        self.table = QTableWidget(0, 5)
+        self.table = WordListTable(0, 5)
         self.table.setHorizontalHeaderLabels([
             self.loc.get("COL_WORD"), self.loc.get("COL_MEANING"),
             self.loc.get("COL_STATUS"), self.loc.get("COL_DUE"), self.loc.get("COL_ADDED"),
         ])
         configure_table(self.table)
+        self.table.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.table.doubleClicked.connect(lambda _: self.edit_word())
+        self.table.itemSelectionChanged.connect(self._on_selection_changed)
         self.table.horizontalHeader().setStretchLastSection(False)
         header = self.table.horizontalHeader()
         for column in range(4):
@@ -364,6 +399,63 @@ class DictionaryWindow(QWidget):
         self.stack.addWidget(self.table)
         self.stack.addWidget(self.empty_state)
         layout.addWidget(self.stack, 1)
+
+        self.action_bar = QFrame()
+        self.action_bar.setObjectName("DictionaryActionBar")
+        action_layout = QHBoxLayout(self.action_bar)
+        action_layout.setContentsMargins(10, 3, 10, 3)
+        action_layout.setSpacing(5)
+        self.selection_label = QLabel("")
+        self.selection_label.setObjectName("Muted")
+        action_layout.addWidget(self.selection_label)
+        action_layout.addStretch(1)
+        self.action_buttons = {}
+        for key, glyph, tooltip, callback in (
+            ("read", "♫", "READ_SELECTED", self.read_selected),
+            ("favorite", "☆", "FAVORITE_SELECTED", self.toggle_selected_favorite),
+            ("status", "▤", "CHANGE_STATUS", self.show_status_menu),
+            ("edit", "✎", "EDIT_SELECTED", self.edit_word),
+            ("copy", "⧉", "COPY_SELECTED", self.copy_selected),
+            ("ai", "✦", "AI_COMPLETE", self.ai_selected),
+            ("delete", "⌫", "DELETE_SELECTED", self.delete_selected),
+        ):
+            button = QPushButton(glyph)
+            button.setObjectName("DictionaryActionButton")
+            button.setCursor(Qt.PointingHandCursor)
+            button.setToolTip(self.loc.get(tooltip))
+            button.setFixedSize(32, 30)
+            icon_name = {"read": "sound.svg", "ai": "ai.svg"}.get(key)
+            if icon_name:
+                icon_path = self.app.path_manager.icon_path(icon_name)
+                if os.path.isfile(icon_path):
+                    button.setIcon(QIcon(icon_path))
+                    button.setIconSize(QSize(17, 17))
+                    button.setText("")
+            button.clicked.connect(callback)
+            action_layout.addWidget(button)
+            self.action_buttons[key] = button
+        self.action_bar.setVisible(False)
+        layout.insertWidget(layout.indexOf(self.stack), self.action_bar)
+
+        self.details_panel = QFrame()
+        self.details_panel.setObjectName("DictionaryDetails")
+        details_layout = QVBoxLayout(self.details_panel)
+        details_layout.setContentsMargins(12, 8, 12, 8)
+        details_layout.setSpacing(3)
+        self.details_title = QLabel("")
+        self.details_title.setObjectName("SectionHeading")
+        self.details_definition = QLabel("")
+        self.details_definition.setTextFormat(Qt.PlainText)
+        self.details_definition.setWordWrap(True)
+        self.details_examples = QLabel("")
+        self.details_examples.setTextFormat(Qt.PlainText)
+        self.details_examples.setObjectName("Caption")
+        self.details_examples.setWordWrap(True)
+        details_layout.addWidget(self.details_title)
+        details_layout.addWidget(self.details_definition)
+        details_layout.addWidget(self.details_examples)
+        self.details_panel.hide()
+        layout.addWidget(self.details_panel)
 
         actions = QHBoxLayout()
         actions.setSpacing(8)
@@ -418,15 +510,36 @@ class DictionaryWindow(QWidget):
         search = self.search_edit.text().strip() or None
         status = self.status_combo.currentData() or None
         sort = self.sort_combo.currentData() or "added_desc"
+        selected_ids = set(self._selected_word_ids())
 
         words = self.database.list_words(source, target, search=search,
-                                         status=status, sort=sort)
+                                         status=status, sort=sort,
+                                         favorites_only=self.favorites_button.isChecked())
         self._populate_table(words)
+        self._populating = True
+        for row in range(self.table.rowCount()):
+            item = self.table.item(row, 0)
+            if item and item.data(Qt.UserRole) in selected_ids:
+                self.table.selectionModel().select(
+                    self.table.model().index(row, 0),
+                    QItemSelectionModel.Select | QItemSelectionModel.Rows)
+        self._populating = False
+        self._on_selection_changed()
 
     def _populate_table(self, words: list[dict]) -> None:
+        self._populating = True
         self.table.setRowCount(0)
         if not words:
             self.stack.setCurrentWidget(self.empty_state)
+            self.empty_state.title_label.setText(
+                self.loc.get("NO_MATCH_TITLE") if self.search_edit.text().strip()
+                or self.favorites_button.isChecked() or self.status_combo.currentData()
+                else self.loc.get("EMPTY_DICTIONARY_TITLE"))
+            self.empty_state.text_label.setText(
+                self.loc.get("NO_MATCH_TEXT") if self.search_edit.text().strip()
+                or self.favorites_button.isChecked() or self.status_combo.currentData()
+                else self.loc.get("EMPTY_DICTIONARY_TEXT"))
+            self._populating = False
             return
         self.stack.setCurrentWidget(self.table)
 
@@ -436,12 +549,18 @@ class DictionaryWindow(QWidget):
             status_key = STATUS_KEYS.get(word.get("status", STATUS_NEW), "STATUS_NEW")
             due_text = format_due(word.get("due_at"), self.loc)
 
-            cells = [word["text"], meanings, self.loc.get(status_key), due_text,
+            cells = [("★ " if word.get("favorite") else "") + word["text"], meanings,
+                     self.loc.get(status_key), due_text,
                      self._format_date(word.get("created_at"))]
             for column, text in enumerate(cells):
                 item = QTableWidgetItem(text)
                 item.setData(Qt.UserRole, word["id"])
+                if column in (0, 1):
+                    item.setToolTip(text)
                 self.table.setItem(row, column, item)
+        self.table.setColumnWidth(0, max(150, self.table.columnWidth(0)))
+        self.table.setColumnWidth(1, max(190, self.table.columnWidth(1)))
+        self._populating = False
 
     @staticmethod
     def _format_date(value: str | None) -> str:
@@ -453,17 +572,63 @@ class DictionaryWindow(QWidget):
             return "—"
 
     def _selected_word_id(self) -> int | None:
-        row = self.table.currentRow()
-        if row < 0:
+        ids = self._selected_word_ids()
+        if not ids:
             return None
-        item = self.table.item(row, 0)
-        return item.data(Qt.UserRole) if item else None
+        return ids[0]
+
+    def _selected_word_ids(self) -> list[int]:
+        selection = self.table.selectionModel()
+        if selection is None:
+            return []
+        ids = []
+        for index in sorted(selection.selectedRows(), key=lambda value: value.row()):
+            item = self.table.item(index.row(), 0)
+            if item is not None and item.data(Qt.UserRole) not in ids:
+                ids.append(item.data(Qt.UserRole))
+        return ids
+
+    def _selected_words(self) -> list[dict]:
+        return [word for word_id in self._selected_word_ids()
+                if (word := self.database.get_word(word_id)) is not None]
+
+    def _on_selection_changed(self) -> None:
+        if getattr(self, "_populating", False):
+            return
+        if not hasattr(self, "action_bar"):
+            return
+        ids = self._selected_word_ids()
+        count = len(ids)
+        self.action_bar.setVisible(bool(count))
+        self.selection_label.setText(self.loc.get("SELECTED_COUNT", count=count))
+        self.action_buttons["edit"].setEnabled(count == 1)
+        self.action_buttons["ai"].setEnabled(
+            count == 1 and bool(getattr(self.app, "ai_service", None))
+            and self.app.ai_service.is_configured())
+        self.action_buttons["favorite"].setText(
+            "★" if count and all(bool(word.get("favorite")) for word in self._selected_words())
+            else "☆")
+        if count == 1:
+            word = self.database.get_word(ids[0])
+            if word:
+                self.details_title.setText(
+                    f"{word['text']}   ·   " + ", ".join(m["text"] for m in word["meanings"]))
+                self.details_definition.setText(
+                    f"{self.loc.get('DEFINITION_LABEL')}: {word.get('definition') or '—'}")
+                examples = word.get("examples") or []
+                self.details_examples.setText(
+                    f"{self.loc.get('EXAMPLES_LABEL')}: " + ("  ·  ".join(examples) if examples else "—"))
+                self.details_panel.show()
+        else:
+            self.details_panel.hide()
 
     # -- actions --------------------------------------------------------- #
 
     def add_word(self) -> None:
         source, target = self._current_pair()
-        dialog = WordEditDialog(self, self.loc, self.colors, source, target)
+        dialog = WordEditDialog(self, self.loc, self.colors, source, target,
+                                ai_service=self.app.ai_service,
+                                language_manager=self.language_manager)
         if dialog.exec() != QDialog.Accepted:
             return
         word_id, created = self.database.save_word(
@@ -475,7 +640,7 @@ class DictionaryWindow(QWidget):
             info(self, self.loc.get("INFO"), self.loc.get("WORD_ALREADY_EXISTS"))
         self.reload()
 
-    def edit_word(self) -> None:
+    def edit_word(self, generate_ai: bool = False) -> None:
         word_id = self._selected_word_id()
         if word_id is None:
             return
@@ -485,6 +650,8 @@ class DictionaryWindow(QWidget):
         dialog = WordEditDialog(self, self.loc, self.colors,
                                 word["source_lang"], word["target_lang"], word=word,
                                 ai_service=self.app.ai_service, language_manager=self.language_manager)
+        if generate_ai and self.app.ai_service.is_configured():
+            QTimer.singleShot(0, dialog._generate_ai)
         if dialog.exec() != QDialog.Accepted:
             return
 
@@ -498,6 +665,52 @@ class DictionaryWindow(QWidget):
         info(self, self.loc.get("SUCCESS"), self.loc.get("WORD_SAVED"))
         self.reload()
 
+    def toggle_selected_favorite(self) -> None:
+        word_ids = self._selected_word_ids()
+        if not word_ids:
+            return
+        words = self._selected_words()
+        target = not all(bool(word.get("favorite")) for word in words)
+        self.database.set_words_favorite(word_ids, target)
+        self.reload()
+
+    def copy_selected(self) -> None:
+        words = self._selected_words()
+        if not words:
+            return
+        QGuiApplication.clipboard().setText("\n".join(
+            f"{word['text']}\t{', '.join(m['text'] for m in word['meanings'])}"
+            for word in words))
+
+    def read_selected(self) -> None:
+        words = self._selected_words()
+        if not words:
+            return
+        from services import audio_queue
+        queue = audio_queue(self.app.settings_manager)
+        queue.replace([(word["text"], word["source_lang"]) for word in words])
+        queue.play()
+
+    def show_status_menu(self) -> None:
+        if not self._selected_word_ids():
+            return
+        menu = QMenu(self)
+        for status, key in STATUS_KEYS.items():
+            menu.addAction(self.loc.get(key), lambda _=False, value=status:
+                           self._set_selected_status(value))
+        menu.exec(self.action_buttons["status"].mapToGlobal(
+            self.action_buttons["status"].rect().bottomLeft()))
+
+    def _set_selected_status(self, status: str) -> None:
+        for word_id in self._selected_word_ids():
+            self.database.update_word(word_id, status=status)
+        self.reload()
+
+    def ai_selected(self) -> None:
+        if not self.app.ai_service.is_configured() or len(self._selected_word_ids()) != 1:
+            return
+        self.edit_word(generate_ai=True)
+
     def delete_word(self) -> None:
         word_id = self._selected_word_id()
         if word_id is None:
@@ -509,6 +722,20 @@ class DictionaryWindow(QWidget):
                        self.loc.get("DELETE_WORD_CONFIRM", word=word["text"])):
             return
         self.database.delete_word(word_id)
+        self.reload()
+
+    def delete_selected(self) -> None:
+        word_ids = self._selected_word_ids()
+        if not word_ids:
+            return
+        names = [word["text"] for word in self._selected_words()]
+        shown = ", ".join(names[:5]) + (", …" if len(names) > 5 else "")
+        if not confirm(self, self.loc.get("DELETE_WORD"),
+                       self.loc.get("DELETE_SELECTED_CONFIRM", count=len(word_ids),
+                                    words=shown)):
+            return
+        for word_id in word_ids:
+            self.database.delete_word(word_id)
         self.reload()
 
     def export_pdf(self) -> None:

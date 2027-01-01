@@ -185,7 +185,6 @@ class ReviewWindow(QDialog):
         self.total = 0
         self.answered = False
 
-        self.setWindowTitle(self.loc.get("LEARNING_TITLE"))
         self.setModal(True)
         self.setMinimumSize(560, 460)
         self.setStyleSheet(_review_qss(colors))
@@ -200,20 +199,6 @@ class ReviewWindow(QDialog):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(24, 22, 24, 22)
         layout.setSpacing(16)
-
-        title = QLabel(self.loc.get("LEARNING_TITLE"))
-        title.setAlignment(Qt.AlignCenter)
-        font = title.font()
-        font.setPointSize(font.pointSize() + 5)
-        font.setBold(True)
-        title.setFont(font)
-        layout.addWidget(title)
-
-        self.subtitle = QLabel("")
-        self.subtitle.setAlignment(Qt.AlignCenter)
-        self.subtitle.setStyleSheet(f"color: {self.colors['text_hint']};")
-        self.subtitle.setWordWrap(True)
-        layout.addWidget(self.subtitle)
 
         self.card = QFrame()
         self.card.setObjectName("ReviewCard")
@@ -304,7 +289,6 @@ class ReviewWindow(QDialog):
             f"{self.language_manager.name(word['source_lang'])} → "
             f"{self.language_manager.name(word['target_lang'])}"
         )
-        self.subtitle.setText(self.loc.get("LEARNING_QUESTION_HINT"))
         self._update_progress()
 
     def _reveal_answer(self) -> None:
@@ -315,7 +299,6 @@ class ReviewWindow(QDialog):
         text = ", ".join(m["text"] for m in meanings) if meanings else "—"
         self.answer_label.setText(text)
         self.answer_label.show()
-        self.subtitle.setText(self.loc.get("RATING_HINT"))
         self._show_answer_button.hide()
         for button in self._rating_buttons:
             button.show()
@@ -340,13 +323,11 @@ class ReviewWindow(QDialog):
 
     def _show_empty(self) -> None:
         if self.total and self.correct + self.wrong > 0:
-            self.subtitle.setText(self.loc.get("LEARNING_SESSION_DONE"))
             self.word_label.setText(self.loc.get("SUCCESS"))
             self.lang_label.setText(self.loc.get("LEARNING_SESSION_SUMMARY", total=self.total))
         else:
             self.word_label.setText("")
             self.lang_label.setText("")
-            self.subtitle.setText(self.loc.get("LEARNING_EMPTY_TEXT"))
         self.answer_label.hide()
         self._show_answer_button.hide()
         for button in self._rating_buttons:

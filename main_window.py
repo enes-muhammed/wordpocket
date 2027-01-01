@@ -617,7 +617,7 @@ class DictionaryApp(QWidget):
         """
 
     def _set_action_icon(self, button: QPushButton, filename: str) -> None:
-        color = "#ffffff" if filename == "save.svg" else self.theme_manager.colors["text"]
+        color = self.theme_manager.colors["text"]
         button.setIcon(tinted_icon(self.path_manager.icon_path(filename), color))
         button.setIconSize(QSize(17, 17))
         button.setProperty("icon_file", filename)
@@ -632,7 +632,7 @@ class DictionaryApp(QWidget):
 
     def _action_button_style(self, color_key: str) -> str:
         c = self.theme_manager.colors
-        primary = color_key == "button_save"
+        primary = False
         text_color = "white" if primary else c["text"]
         background = c[color_key] if primary else c["surface"]
         hover = c[color_key + "_hover"] if primary else c["track"]

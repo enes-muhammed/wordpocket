@@ -161,7 +161,7 @@ def window_qss(colors: dict) -> str:
         QLabel {{ background: transparent; }}
         QLineEdit, QTextEdit, QPlainTextEdit, QSpinBox, QDoubleSpinBox, QKeySequenceEdit {{
             background: {c['surface']}; color: {c['text']}; border: 1px solid {c['border']};
-            border-radius: 4px; padding: 7px 10px;
+            border-radius: 9px; padding: 7px 10px;
             selection-background-color: {c['button_primary']}; selection-color: white;
         }}
         QLineEdit:hover, QTextEdit:hover, QPlainTextEdit:hover, QSpinBox:hover,
@@ -169,7 +169,7 @@ def window_qss(colors: dict) -> str:
         QLineEdit:focus, QTextEdit:focus, QPlainTextEdit:focus, QSpinBox:focus,
         QDoubleSpinBox:focus, QKeySequenceEdit:focus {{ border-color: {c['text']}; }}
         QComboBox {{ background: {c['surface']}; border: 1px solid {c['border']};
-            border-radius: 4px; padding: 6px 28px 6px 10px; min-height: 20px; }}
+            border-radius: 5px; padding: 6px 28px 6px 10px; min-height: 20px; }}
         QComboBox:hover, QComboBox:focus {{ border-color: {c['text_hint']}; }}
         QComboBox::drop-down {{ subcontrol-origin: padding; subcontrol-position: top right;
             width: 24px; border-left: 1px solid {c['border']}; }}
@@ -178,7 +178,7 @@ def window_qss(colors: dict) -> str:
             border: 1px solid {c['border']}; padding: 3px; outline: none;
             selection-background-color: {c['list_selected_bg']}; selection-color: white; }}
         QPushButton {{ background: {c['button_primary']}; color: white; border: 1px solid {c['button_primary']};
-            border-radius: 4px; padding: 7px 14px; }}
+            border-radius: 9px; padding: 7px 14px; font-weight: 600; }}
         QPushButton:hover {{ background: {c['button_primary_hover']}; }}
         QPushButton:pressed {{ background: {c['button_primary_pressed']}; }}
         QPushButton:focus {{ border-color: {c['text_hint']}; }}
@@ -284,7 +284,7 @@ def dashboard_qss(colors: dict) -> str:
 
         QFrame#StatCard {{ background-color: {colors['card_bg']};
                            border: 1px solid {divider};
-                           border-radius: 4px; }}
+                           border-radius: 6px; }}
         QFrame#StatCard QLabel#StatValue {{ color: {colors['text']};
                                             font-size: 19pt; font-weight: bold; }}
         QFrame#StatCard QLabel#StatCaption {{ color: {colors['text_hint']}; font-size: 9pt; }}
@@ -292,11 +292,11 @@ def dashboard_qss(colors: dict) -> str:
 
         QFrame#CardPanel {{ background-color: {colors['card_bg']};
                             border: 1px solid {divider};
-                            border-radius: 4px; }}
+                            border-radius: 6px; }}
 
         QFrame#DashboardHero {{ background-color: {colors['card_bg']};
                                 border: 1px solid {divider};
-                                border-radius: 4px; }}
+                                border-radius: 6px; }}
         QProgressBar#StatProgress {{
             background-color: {track};
             border: none;
@@ -318,6 +318,39 @@ def dashboard_qss(colors: dict) -> str:
         QPushButton#PrimaryAction:pressed {{ background-color: {colors['button_primary_pressed']}; }}
         QPushButton#PrimaryAction:disabled {{ background-color: {colors['language_list']};
                                               color: {colors['muted']}; }}
+        QFrame#DictionaryActionBar, QFrame#DictionaryDetails {{
+            background-color: {colors['card_bg']};
+            border: 1px solid {divider};
+            border-radius: 6px;
+        }}
+        QPushButton#DictionaryActionButton {{
+            background-color: {colors['surface']};
+            color: {colors['text']};
+            border: 1px solid {divider};
+            border-radius: 5px;
+            padding: 2px;
+            font-size: 12pt;
+        }}
+        QPushButton#DictionaryActionButton:hover {{
+            background-color: {colors['track']};
+            border-color: {colors['accent']};
+        }}
+        QPushButton#DictionaryActionButton:disabled {{
+            color: {colors['muted']};
+            background-color: {colors['track']};
+        }}
+        QPushButton#FavoriteFilter {{
+            background-color: {colors['surface']};
+            color: {colors['text_hint']};
+            border: 1px solid {divider};
+            border-radius: 5px;
+            padding: 6px 10px;
+        }}
+        QPushButton#FavoriteFilter:checked {{
+            background-color: {colors['accent_soft']};
+            color: {colors['accent']};
+            border-color: {colors['accent']};
+        }}
     """
 
 
@@ -379,20 +412,20 @@ class EmptyState(QWidget):
         glyph.setStyleSheet(f"color: {colors['muted']}; font-size: 34pt;")
         layout.addWidget(glyph)
 
-        title_label = QLabel(title)
-        title_label.setAlignment(Qt.AlignCenter)
-        font = title_label.font()
+        self.title_label = QLabel(title)
+        self.title_label.setAlignment(Qt.AlignCenter)
+        font = self.title_label.font()
         font.setBold(True)
         font.setPointSize(font.pointSize() + 3)
-        title_label.setFont(font)
-        layout.addWidget(title_label)
+        self.title_label.setFont(font)
+        layout.addWidget(self.title_label)
 
-        text_label = QLabel(text)
-        text_label.setAlignment(Qt.AlignCenter)
-        text_label.setWordWrap(True)
-        text_label.setStyleSheet(f"color: {colors['text_hint']};")
-        text_label.setMaximumWidth(420)
-        layout.addWidget(text_label, alignment=Qt.AlignCenter)
+        self.text_label = QLabel(text)
+        self.text_label.setAlignment(Qt.AlignCenter)
+        self.text_label.setWordWrap(True)
+        self.text_label.setStyleSheet(f"color: {colors['text_hint']};")
+        self.text_label.setMaximumWidth(420)
+        layout.addWidget(self.text_label, alignment=Qt.AlignCenter)
 
 
 class SideDragListWidget(QListWidget):

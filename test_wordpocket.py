@@ -87,7 +87,8 @@ class DatabaseTests(unittest.TestCase):
         os.remove(self.path)
         conn = sqlite3.connect(self.path)
         conn.executescript(_SCHEMA)
-        conn.execute("INSERT INTO words VALUES(1,'old','old','ENG','TUR','mastered',?,?)",
+        conn.execute("INSERT INTO words(id,text,normalized,source_lang,target_lang,status,created_at,updated_at) "
+                     "VALUES(1,'old','old','ENG','TUR','mastered',?,?)",
                      (utcnow(), utcnow()))
         conn.execute("INSERT INTO meanings VALUES(1,1,'eski','user',0,?)", (utcnow(),))
         conn.execute("INSERT INTO progress VALUES(1,?,30,2.5,5,1,?)",
@@ -119,6 +120,26 @@ class DatabaseTests(unittest.TestCase):
         self.assertEqual(stats["done"], 0)
         self.assertEqual(stats["ready"], 0)
         self.assertEqual(stats["due"], 1)
+
+    def test_dictionary_favorites_details_and_legacy_schema(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "words.db")
+            db = Database(path)
+            first, _ = db.save_word("book", "ENG", "TUR", ["kitap", "cilt"])
+            second, _ = db.save_word("tree", "ENG", "TUR", ["ağaç"])
+            db.save_details(first, "Yazılı eser", ["Read the book.", "The book is open."])
+            db.set_words_favorite([first], True)
+            self.assertEqual(db.list_words("ENG", "TUR", favorites_only=True)[0]["id"], first)
+            self.assertEqual(db.list_words("ENG", "TUR", search="open")[0]["id"], first)
+            self.assertEqual(len(db.get_word(first)["meanings"]), 2)
+            db._conn().execute("ALTER TABLE words DROP COLUMN favorite")
+            db._conn().commit()
+            db.close()
+            db = Database(path)
+            self.assertEqual(db.get_word(first)["favorite"], 0)
+            self.assertEqual(db.get_word(first)["definition"], "Yazılı eser")
+            self.assertEqual(db.get_word(second)["text"], "tree")
+            db.close()
 
 
 class QtTests(unittest.TestCase):
@@ -202,7 +223,51 @@ class QtTests(unittest.TestCase):
                 main.save_to_dictionary()
                 word = main.database.get_word_by_text("hello", "ENG", "TUR")
                 self.assertEqual(word["meanings"][0]["text"], "Merhaba")
+            main.translation_timer.stop()
             main.hide()
+            main.tray.hide()
+            main.database.close()
+            main.deleteLater()
+            app.processEvents()
+
+    def test_dictionary_multi_select_toolbar_and_actions(self):
+        from PySide6.QtCore import QItemSelectionModel, Qt
+        from PySide6.QtWidgets import QApplication
+        from main_window import DictionaryApp
+        from dictionary import DictionaryWindow
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.dict(os.environ, {"LOCALAPPDATA": directory}), \
+             patch.object(DictionaryApp, "_restart_global_shortcut", lambda self: None), \
+             patch.object(DictionaryApp, "show_first_run_wizard", lambda self: None):
+            main = DictionaryApp()
+            first, _ = main.database.save_word("book", "ENG", "TUR", ["kitap", "cilt"])
+            second, _ = main.database.save_word("tree", "ENG", "TUR", ["ağaç"])
+            main.database.save_details(first, "Yazılı eser", ["Read this book.", "The book is open."])
+            dictionary = DictionaryWindow(main, embedded=True)
+            first_row = next(row for row in range(dictionary.table.rowCount())
+                             if dictionary.table.item(row, 0).data(Qt.UserRole) == first)
+            second_row = next(row for row in range(dictionary.table.rowCount())
+                              if dictionary.table.item(row, 0).data(Qt.UserRole) == second)
+            dictionary.table.selectRow(first_row)
+            app.processEvents()
+            self.assertFalse(dictionary.action_bar.isHidden())
+            self.assertIn("Yazılı eser", dictionary.details_definition.text())
+            dictionary.table.selectionModel().select(
+                dictionary.table.model().index(second_row, 0),
+                QItemSelectionModel.Select | QItemSelectionModel.Rows)
+            self.assertEqual(len(dictionary._selected_word_ids()), 2)
+            dictionary.copy_selected()
+            self.assertIn("book", QApplication.clipboard().text())
+            dictionary.toggle_selected_favorite()
+            self.assertEqual(main.database.get_word(first)["favorite"], 1)
+            self.assertEqual(main.database.get_word(second)["favorite"], 1)
+            dictionary.favorites_button.setChecked(True)
+            self.assertEqual(dictionary.table.rowCount(), 2)
+            with patch("dictionary.confirm", return_value=True):
+                dictionary.delete_selected()
+            self.assertEqual(main.database.count_words("ENG", "TUR"), 0)
+            dictionary.close()
             main.tray.hide()
             main.database.close()
             main.deleteLater()
@@ -343,8 +408,10 @@ class AIButtonTests(unittest.TestCase):
                 return QDialog.Accepted
             with patch.object(main.ai_service, "generate", side_effect=generate) as request, \
                  patch.object(WordEditDialog, "exec", accept_dialog), \
-                 patch("main_window.QTimer.singleShot"):
+                 patch("main_window.QTimer.singleShot"), \
+                 patch("dictionary.info"):
                 main.word_entry.setText("tree")
+                main.translation_timer.stop()
                 main.open_ai_completion()
                 word = main.database.get_word_by_text("tree", "ENG", "TUR")
                 self.assertEqual(word["definition"], "Odunsu bitki")
@@ -409,15 +476,18 @@ class FallbackTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory, \
              patch.dict(os.environ, {"LOCALAPPDATA": directory}), \
              patch.object(DictionaryApp, "_restart_global_shortcut", lambda self: None), \
-             patch.object(DictionaryApp, "show_first_run_wizard", lambda self: None):
+             patch.object(DictionaryApp, "show_first_run_wizard", lambda self: None), \
+             patch.object(DictionaryApp, "translate_word", lambda self: None):
             for iteration in range(2):
                 main = DictionaryApp()
                 main.word_entry.setText("hello")
+                main.translation_timer.stop()
                 result = TranslationResult("hello", "ENG", "TUR", text="Merhaba", fallback=True)
                 with patch.object(main.tray.icon, "showMessage") as notice:
                     main._on_translation_finished(result)
                     main._on_translation_finished(result)
                     self.assertEqual(notice.call_count, 1 if iteration == 0 else 0)
+                main.translation_timer.stop()
                 main.hide()
                 main.tray.hide()
                 main.database.close()

@@ -385,11 +385,11 @@ def _neutral_palette(dark: bool) -> dict:
         input_border, translation_border = "#50617a", "#526b83"
         save, save_hover, save_pressed = "#416da9", "#507ebc", "#35598c"
     else:
-        background, surface, border, text, hint = "#edf2f8", "#f9fbff", "#cbd6e4", "#26364b", "#53667d"
-        primary, hover, pressed = "#4268aa", "#365b9b", "#2c4c86"
-        side, selected, track = "#e5edf6", "#4268aa", "#dce6f2"
-        input_border, translation_border = "#bdcde1", "#b7cddd"
-        save, save_hover, save_pressed = "#3868a3", "#305b91", "#274b79"
+        background, surface, border, text, hint = "#f4f7f6", "#ffffff", "#dce5e1", "#202b27", "#687771"
+        primary, hover, pressed = "#278263", "#216f55", "#1b604a"
+        side, selected, track = "#eef3f0", "#278263", "#e8f1ed"
+        input_border, translation_border = "#cbd9d2", "#c4d8cf"
+        save, save_hover, save_pressed = "#278263", "#216f55", "#1b604a"
     base.update(
         background=background, surface=surface, border=border, divider=border,
         text=text, text_hint=hint, text_hint_italic=hint, muted=hint,

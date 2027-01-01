@@ -57,8 +57,15 @@ class Database:
         self._write_lock = threading.RLock()
         self._conn().executescript(_SCHEMA)
         self._conn().commit()
+        self._ensure_word_columns()
         self._migrate_review_activity()
         self._migrate_added_days()
+
+    def _ensure_word_columns(self) -> None:
+        """Add fields introduced after the first SQLite schema without losing rows."""
+        columns = {row["name"] for row in self._conn().execute("PRAGMA table_info(words)")}
+        if "favorite" not in columns:
+            self._execute("ALTER TABLE words ADD COLUMN favorite INTEGER NOT NULL DEFAULT 0")
 
     def _migrate_added_days(self) -> None:
         if self._meta_get("added_days_v1") == "1":
@@ -275,7 +282,7 @@ class Database:
         return word_id, True
 
     def update_word(self, word_id: int, text: str | None = None,
-                    status: str | None = None) -> None:
+                    status: str | None = None, favorite: bool | None = None) -> None:
         fields, params = [], []
         if text is not None:
             fields.append("text = ?")
@@ -285,6 +292,9 @@ class Database:
         if status is not None:
             fields.append("status = ?")
             params.append(status)
+        if favorite is not None:
+            fields.append("favorite = ?")
+            params.append(int(bool(favorite)))
         fields.append("updated_at = ?")
         params.append(utcnow())
         params.append(word_id)
@@ -292,6 +302,17 @@ class Database:
 
     def delete_word(self, word_id: int) -> None:
         self._execute("DELETE FROM words WHERE id = ?", (word_id,))
+
+    def set_words_favorite(self, word_ids: list[int], favorite: bool) -> int:
+        ids = list(dict.fromkeys(int(word_id) for word_id in word_ids))
+        if not ids:
+            return 0
+        placeholders = ",".join("?" for _ in ids)
+        with self._write_lock, self._conn() as conn:
+            cursor = conn.execute(
+                f"UPDATE words SET favorite=?, updated_at=? WHERE id IN ({placeholders})",
+                (int(bool(favorite)), utcnow(), *ids))
+            return cursor.rowcount
 
     def set_meaning_origin_user(self, meaning_id: int) -> None:
         self._execute("UPDATE meanings SET origin = ? WHERE id = ?", (ORIGIN_USER, meaning_id))
@@ -370,17 +391,22 @@ class Database:
         self._touch_word(word_id)
 
     def list_words(self, source: str, target: str, search: str | None = None,
-                   status: str | None = None, sort: str = "added_desc") -> list[dict]:
+                   status: str | None = None, sort: str = "added_desc",
+                   favorites_only: bool = False) -> list[dict]:
         query = "SELECT * FROM words WHERE source_lang = ? AND target_lang = ?"
         params: list = [source, target]
         if status:
             query += " AND status = ?"
             params.append(status)
+        if favorites_only:
+            query += " AND favorite = 1"
         if search:
             query += (" AND (text LIKE ? OR id IN "
-                      "(SELECT word_id FROM meanings WHERE text LIKE ?))")
+                      "(SELECT word_id FROM meanings WHERE text LIKE ?) OR id IN "
+                      "(SELECT word_id FROM word_details "
+                      "WHERE definition LIKE ? OR examples LIKE ?))")
             like = f"%{search}%"
-            params.extend([like, like])
+            params.extend([like, like, like, like])
 
         order = {
             "added_desc": "created_at DESC",
@@ -633,6 +659,7 @@ CREATE TABLE IF NOT EXISTS words (
     source_lang  TEXT NOT NULL,
     target_lang  TEXT NOT NULL,
     status       TEXT NOT NULL DEFAULT 'new',
+    favorite     INTEGER NOT NULL DEFAULT 0,
     created_at   TEXT NOT NULL,
     updated_at   TEXT NOT NULL,
     UNIQUE(normalized, source_lang, target_lang)
