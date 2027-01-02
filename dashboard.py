@@ -38,6 +38,8 @@ from dictionary import DictionaryWindow
 from learning import ReviewWindow
 from settings import SettingsPanel
 from ui_components import (
+    CardGridLayout,
+    DeckPreviewCard,
     NavButton,
     PageHeader,
     StatCard,
@@ -251,7 +253,8 @@ class DashboardWindow(QWidget):
 
     def _start_daily(self) -> None:
         window = ReviewWindow(self, self.database, self.language_manager, self.loc,
-                              self.theme_manager.colors, None, None)
+                              self.theme_manager.colors, None, None,
+                              settings_manager=self.app.settings_manager)
         window.exec()
         self._refresh_overview()
 
@@ -276,11 +279,16 @@ class DashboardWindow(QWidget):
     # ------------------------------------------------------------------ #
 
     def _build_learning_page(self) -> QWidget:
-        page, layout = self._scroll_page()
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(14)
         layout.addWidget(PageHeader(
             self.loc.get("LEARNING_PANEL_TITLE"), self.loc.get("LEARNING_PANEL_SUBTITLE")
         ))
 
+        # Setup bar: the language pair to study, the due/new hint and the action
+        # that opens a session, all on one line above the preview.
         pair_row = QHBoxLayout()
         pair_row.setSpacing(10)
         pair_row.addWidget(self._caption(self.loc.get("LEARNING_PAIR_LABEL")))
@@ -291,39 +299,45 @@ class DashboardWindow(QWidget):
         arrow.setObjectName("Muted")
         pair_row.addWidget(arrow)
         pair_row.addWidget(self.learning_target_combo)
-        pair_row.addStretch()
-        layout.addLayout(pair_row)
-
-        cards_row = QHBoxLayout()
-        cards_row.setSpacing(14)
-        self.learning_due_card = StatCard(self.loc.get("LEARNING_DUE_CARD"))
-        self.learning_total_card = StatCard(self.loc.get("LEARNING_TOTAL_CARD"))
-        cards_row.addWidget(self.learning_due_card)
-        cards_row.addWidget(self.learning_total_card)
-        cards_row.addStretch()
-        layout.addLayout(cards_row)
-
+        pair_row.addSpacing(12)
+        self.learning_hint = QLabel("")
+        self.learning_hint.setObjectName("Muted")
+        pair_row.addWidget(self.learning_hint, 1)
         self.learning_start_button = QPushButton(self.loc.get("LEARNING_START_SESSION"))
         self.learning_start_button.setObjectName("PrimaryAction")
         self.learning_start_button.setCursor(Qt.PointingHandCursor)
-        self.learning_start_button.setMinimumHeight(38)
+        self.learning_start_button.setMinimumHeight(36)
         self.learning_start_button.clicked.connect(self._start_learning)
-        start_row = QHBoxLayout()
-        start_row.addWidget(self.learning_start_button)
-        start_row.addStretch()
-        layout.addLayout(start_row)
+        pair_row.addWidget(self.learning_start_button)
+        layout.addLayout(pair_row)
 
-        hint = QLabel(self.loc.get("LEARNING_SESSION_HINT"))
-        hint.setObjectName("Caption")
-        hint.setWordWrap(True)
-        layout.addWidget(hint)
+        # Deck preview: a header with the live card count above a scrollable,
+        # equal-column grid of preview tiles.
+        head_row = QHBoxLayout()
+        preview_title = QLabel(self.loc.get("LEARNING_DECK_PREVIEW"))
+        preview_title.setObjectName("SectionHeading")
+        self.learning_count = QLabel("")
+        self.learning_count.setObjectName("Muted")
+        head_row.addWidget(preview_title)
+        head_row.addStretch(1)
+        head_row.addWidget(self.learning_count)
+        layout.addLayout(head_row)
+
+        self.learning_scroll = QScrollArea()
+        self.learning_scroll.setWidgetResizable(True)
+        self.learning_scroll.setFrameShape(QFrame.NoFrame)
+        self.learning_scroll.viewport().setAutoFillBackground(False)
+        self.learning_content = QWidget()
+        self.learning_content.setAutoFillBackground(False)
+        self.learning_flow = CardGridLayout(self.learning_content, min_item_width=250,
+                                            h_spacing=14, v_spacing=14)
+        self.learning_scroll.setWidget(self.learning_content)
+        layout.addWidget(self.learning_scroll, 1)
 
         self.learning_status = QLabel("")
         self.learning_status.setObjectName("Muted")
         self.learning_status.setWordWrap(True)
         layout.addWidget(self.learning_status)
-
-        layout.addStretch()
 
         self._populate_learning_combos()
         self.learning_source_combo.currentIndexChanged.connect(self._refresh_learning)
@@ -346,23 +360,79 @@ class DashboardWindow(QWidget):
                 combo.setCurrentIndex(index)
             combo.blockSignals(False)
 
+    def _status_names(self) -> dict:
+        return {
+            "new": self.loc.get("STATUS_NEW"),
+            "to learn": self.loc.get("STATUS_TO_LEARN"),
+            "reviewing": self.loc.get("STATUS_REVIEWING"),
+            "learning": self.loc.get("STATUS_LEARNING"),
+            "mastered": self.loc.get("STATUS_MASTERED"),
+            "ignored": self.loc.get("STATUS_IGNORED"),
+        }
+
+    def _preview_due(self, word: dict) -> tuple[str, str]:
+        """(badge text, tint key) for a word's SM-2 schedule, as on the tiles."""
+        if not int(word.get("review_count") or 0):
+            return self.loc.get("LEARNING_NEW_BADGE"), "new"
+        next_review = word.get("next_review")
+        days = 0
+        if next_review:
+            try:
+                due = datetime.fromisoformat(next_review)
+                if due.tzinfo is None:
+                    due = due.replace(tzinfo=timezone.utc)
+                days = (due.astimezone().date() - datetime.now(timezone.utc).astimezone().date()).days
+            except Exception:
+                days = 0
+        if days <= 0:
+            return self.loc.get("DUE_TODAY"), "due"
+        return self.loc.get("LEARNING_DUE_IN_DAYS", n=days), "later"
+
+    def _clear_learning_grid(self) -> None:
+        while self.learning_flow.count():
+            item = self.learning_flow.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.setParent(None)
+                widget.deleteLater()
+
+    def _speak_word(self, word: dict) -> None:
+        try:
+            from services import speak_word
+            speak_word(word.get("text", ""), word.get("source_lang", ""),
+                       self.language_manager, self.app.settings_manager)
+        except Exception:
+            pass
+
     def _refresh_learning(self, *_args) -> None:
         source = self.learning_source_combo.currentData()
         target = self.learning_target_combo.currentData()
         if not source or not target:
             return
-        due = self.database.due_count(source, target, utcnow())
+        self._clear_learning_grid()
+        words = self.database.review_queue(source, target, utcnow())
         total = self.database.count_words(source, target)
-        self.learning_due_card.set_value(str(due))
-        self.learning_total_card.set_value(str(total))
-        self.learning_start_button.setEnabled(due > 0)
-        if due == 0:
+        status_names = self._status_names()
+        for word in words:
+            due_text, due_key = self._preview_due(word)
+            card = DeckPreviewCard(word, self.colors, speak_cb=self._speak_word,
+                                   due_text=due_text, due_key=due_key,
+                                   status_names=status_names)
+            card.clicked.connect(self._start_learning)
+            self.learning_flow.addWidget(card)
+        self.learning_count.setText(
+            self.loc.get("LEARNING_CARDS_COUNT", n=len(words)) if words else "")
+        self.learning_scroll.setVisible(bool(words))
+        self.learning_start_button.setEnabled(bool(words))
+        if words:
+            self.learning_hint.setText(self.loc.get("LEARNING_SESSION_HINT"))
+            self.learning_status.setText("")
+        else:
+            self.learning_hint.setText("")
             self.learning_status.setText(
                 self.loc.get("LEARNING_NO_DUE") if total
                 else self.loc.get("LEARNING_EMPTY_TEXT")
             )
-        else:
-            self.learning_status.setText("")
 
     def _start_learning(self) -> None:
         source = self.learning_source_combo.currentData()
@@ -372,6 +442,7 @@ class DashboardWindow(QWidget):
         window = ReviewWindow(
             self, self.database, self.language_manager, self.loc,
             self.theme_manager.colors, source, target,
+            settings_manager=self.app.settings_manager,
         )
         window.exec()
         self._refresh_learning()

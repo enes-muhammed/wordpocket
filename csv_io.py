@@ -9,8 +9,10 @@ from database import ALL_STATUSES, ORIGIN_USER, normalize
 
 
 FIELDS = ("word", "meaning", "additional_meanings", "source", "target", "status",
-          "created_at", "due_at", "interval_days", "ease", "reps", "lapses", "last_review_at")
+          "created_at", "next_review", "interval_days", "ease_factor",
+          "review_count", "correct_count", "last_reviewed")
 MAPPABLE = ("word", "meaning", "additional_meanings", "source", "target", "status")
+_STATUS_BY_LOWER = {name.lower(): name for name in ALL_STATUSES}
 ALIASES = {
     "word": ("word", "source_word", "text", "kelime"),
     "meaning": ("meaning", "translation", "primary_translation", "anlam", "çeviri"),
@@ -49,6 +51,19 @@ def suggested_mapping(headers):
             for field in MAPPABLE}
 
 
+def canonical_status(value):
+    """Map a CSV status cell to its canonical form.
+
+    Returns ``""`` for an empty cell (the app default applies), the canonical
+    Title-case status when recognised case-insensitively, or ``None`` when the
+    value is not a known status.
+    """
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    return _STATUS_BY_LOWER.get(text.lower())
+
+
 def language_key(value):
     value = str(value or "").strip().casefold()
     return next((key for key, lang in LANGUAGES.items()
@@ -72,10 +87,10 @@ def preview_rows(rows, mapping, default_source, default_target, database, column
         word, meaning = cell("word"), cell("meaning")
         source = language_key(cell("source")) if mapping.get("source") is not None else default_source
         target = language_key(cell("target")) if mapping.get("target") is not None else default_target
-        status = cell("status").lower()
+        status = canonical_status(cell("status"))
         item = dict(row=number, word=word, meanings=[meaning] if meaning else [],
-                    source=source, target=target, status=status, kind="invalid", action="skip",
-                    reason="", existing_id=None)
+                    source=source, target=target, status=status or "", kind="invalid",
+                    action="skip", reason="", existing_id=None)
         result.append(item)
         if column_count is not None and len(cells) != column_count:
             item["reason"] = "Sütun sayısı başlıkla uyuşmuyor"
@@ -86,7 +101,7 @@ def preview_rows(rows, mapping, default_source, default_target, database, column
         if source not in LANGUAGES or target not in LANGUAGES:
             item["reason"] = "Dil eksik veya tanınmıyor"
             continue
-        if status and status not in ALL_STATUSES:
+        if status is None:
             item["reason"] = "Öğrenme durumu tanınmıyor"
             continue
         extra = cell("additional_meanings")

@@ -11,40 +11,66 @@ from unittest.mock import Mock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+import srs
 from database import Database, _SCHEMA, local_day_bounds, today_cutoff, utcnow
-from learning import CardState, SM2Scheduler, RATINGS
 
 
 class SchedulerTests(unittest.TestCase):
     def test_grades_and_growth(self):
-        scheduler = SM2Scheduler()
         now = datetime(2026, 1, 1, tzinfo=timezone.utc)
-        state = CardState(interval_days=10, ease=2.5, reps=4)
-        results = {r: scheduler.schedule(state, r, now) for r in RATINGS}
-        self.assertLess(results["forgot"].interval_days, 0.01)
-        self.assertLess(results["hard"].interval_days, results["remembered"].interval_days)
-        self.assertLess(results["remembered"].interval_days, results["easy"].interval_days)
-        for rating in ("hard", "easy"):
-            card = CardState()
+        card = {"review_count": 4, "ease_factor": 2.5, "interval_days": 10,
+                "correct_count": 4, "last_reviewed": None, "next_review": None}
+        results = {grade: srs.apply_grade(card, grade, now) for grade in srs.GRADES}
+        # Easy multiplies by ease x 1.5, Good by ease alone, Hard by ease x 0.5,
+        # and Again (could not recall) snaps the interval back to a single day.
+        self.assertEqual(results["easy"]["interval_days"], int(10 * 2.5 * 1.5))
+        self.assertEqual(results["good"]["interval_days"], int(10 * 2.5))
+        self.assertEqual(results["hard"]["interval_days"], int(10 * 2.5 * 0.5))
+        self.assertEqual(results["again"]["interval_days"], 1)
+        self.assertLess(results["again"]["interval_days"], results["hard"]["interval_days"])
+        self.assertLess(results["hard"]["interval_days"], results["good"]["interval_days"])
+        self.assertLess(results["good"]["interval_days"], results["easy"]["interval_days"])
+        self.assertGreater(results["easy"]["ease_factor"], results["again"]["ease_factor"])
+
+        growth = {}
+        for grade in ("hard", "easy"):
+            state = None
             for _ in range(8):
-                result = scheduler.schedule(card, rating, now)
-                card = CardState(result.due_at, result.interval_days, result.ease,
-                                 result.reps, result.lapses)
-            if rating == "hard":
-                hard_interval = card.interval_days
-            else:
-                self.assertGreater(card.interval_days, hard_interval * 5)
-        for _ in range(20):
-            previous = state.interval_days
-            result = scheduler.schedule(state, "forgot", now)
-            if state.lapses and state.reps == 0:
-                self.assertLessEqual(result.interval_days, previous)
-            state = CardState(result.due_at, result.interval_days, result.ease,
-                              result.reps, result.lapses)
-        self.assertEqual(state.lapses, 20)
-        self.assertGreaterEqual(state.ease, scheduler.MIN_EASE)
+                state = srs.apply_grade(state, grade, now)
+            growth[grade] = state
+        self.assertEqual(growth["hard"]["interval_days"], 1)
+        self.assertGreater(growth["easy"]["interval_days"], growth["hard"]["interval_days"] * 5)
+        self.assertGreaterEqual(growth["hard"]["ease_factor"], srs.MIN_EASE)
+        self.assertLessEqual(growth["easy"]["ease_factor"], srs.MAX_EASE)
+
         with self.assertRaises(ValueError):
-            scheduler.schedule(state, "invalid", now)
+            srs.apply_grade(card, "invalid", now)
+
+    def test_same_day_regrade_leaves_schedule(self):
+        now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        card = {"review_count": 3, "ease_factor": 2.2, "interval_days": 12,
+                "correct_count": 2}
+        good = srs.regrade(card, "good", now)
+        self.assertEqual(good["interval_days"], 12)
+        self.assertEqual(good["ease_factor"], 2.2)
+        self.assertEqual(good["review_count"], 3)
+        self.assertEqual(srs.regrade(card, "again", now)["interval_days"], 1)
+        self.assertEqual(srs.regrade(card, "hard", now)["interval_days"], 12)
+        self.assertEqual(srs.regrade(card, "easy", now)["interval_days"], 12)
+
+    def test_status_promotion_never_demotes(self):
+        self.assertEqual(srs.status_from_progress(0, 0), srs.STATUS_NEW)
+        self.assertEqual(srs.status_from_progress(3, 1), srs.STATUS_REVIEWING)
+        self.assertEqual(srs.status_from_progress(3, srs.LEARNING_INTERVAL_DAYS),
+                         srs.STATUS_LEARNING)
+        self.assertEqual(srs.status_from_progress(3, srs.MASTERED_INTERVAL_DAYS),
+                         srs.STATUS_MASTERED)
+        self.assertIsNone(srs.promotion_target(srs.STATUS_MASTERED, srs.STATUS_LEARNING))
+        self.assertEqual(srs.promotion_target(srs.STATUS_NEW, srs.STATUS_LEARNING),
+                         srs.STATUS_LEARNING)
+        self.assertTrue(srs.lapses_on_grade(srs.STATUS_MASTERED, "again"))
+        self.assertFalse(srs.lapses_on_grade(srs.STATUS_REVIEWING, "again"))
+        self.assertFalse(srs.lapses_on_grade(srs.STATUS_MASTERED, "hard"))
 
 
 class DatabaseTests(unittest.TestCase):
@@ -65,18 +91,20 @@ class DatabaseTests(unittest.TestCase):
         first, _ = self.db.save_word("apple", "ENG", "TUR", ["elma"])
         second, _ = self.db.save_word("pear", "ENG", "TUR", ["armut"])
         self.assertEqual(self.stats()["due"], 2)
-        scheduler = SM2Scheduler()
-        result = scheduler.schedule(CardState(), "easy")
-        self.db.record_review(first, "easy", None, result, utcnow())
+        now = datetime.now(timezone.utc)
+        state = srs.apply_grade(None, "easy", now)
+        self.db.record_grade(first, state, srs.STATUS_REVIEWING,
+                             now.isoformat(timespec="seconds"), grade="easy")
         self.assertEqual(self.stats()["done"], 1)
         self.assertEqual(self.stats()["due"], 1)
-        result = scheduler.schedule(CardState(), "easy")
-        self.db.record_review(second, "easy", None, result, utcnow())
+        state = srs.apply_grade(None, "easy", now)
+        self.db.record_grade(second, state, srs.STATUS_REVIEWING,
+                             now.isoformat(timespec="seconds"), grade="easy")
         self.assertEqual(self.stats()["due"], 0)
         self.assertEqual(self.stats()["streak"], 1)
         self.db.close()
         self.db = Database(self.path)
-        self.assertEqual(self.db.get_progress(first)["reps"], 1)
+        self.assertEqual(self.db.get_progress(first)["review_count"], 1)
         self.assertEqual(len(self.db.list_reviews(first)), 1)
         self.db.delete_word(first)
         self.db.delete_word(second)
@@ -97,7 +125,9 @@ class DatabaseTests(unittest.TestCase):
         conn.close()
         self.db = Database(self.path)
         self.assertEqual(self.db.get_word(1)["meanings"][0]["text"], "eski")
-        self.assertEqual(self.db.get_progress(1)["reps"], 5)
+        self.assertEqual(self.db.get_word(1)["status"], "Mastered")
+        self.assertEqual(self.db.get_progress(1)["review_count"], 5)
+        self.assertEqual(self.db.get_progress(1)["interval_days"], 30)
         self.assertEqual(self.stats()["total"], 1)
 
     def test_streak_gaps_and_periods(self):
@@ -111,15 +141,18 @@ class DatabaseTests(unittest.TestCase):
         self.assertEqual(self.stats()["streak"], 3)
         word, _ = self.db.save_word("today", "ENG", "TUR", ["bugün"])
         noon = datetime.combine(today, datetime.min.time()).astimezone() + timedelta(hours=12)
-        result = SM2Scheduler().schedule(CardState(), "forgot", noon)
-        self.db.record_review(word, "forgot", None, result, noon.isoformat())
+        state = srs.apply_grade(None, "hard", noon)
+        self.db.record_grade(word, state, srs.STATUS_REVIEWING,
+                             noon.isoformat(timespec="seconds"), grade="hard")
         start, end = local_day_bounds()
         stats = self.db.dashboard_stats(start, end, start, end, noon.isoformat())
         self.assertEqual(stats["added"], 1)
         self.assertEqual(stats["reviews"], 1)
-        self.assertEqual(stats["done"], 0)
+        # Hard reschedules a day out, so the word is done for today and no
+        # longer due or ready.
+        self.assertEqual(stats["done"], 1)
         self.assertEqual(stats["ready"], 0)
-        self.assertEqual(stats["due"], 1)
+        self.assertEqual(stats["due"], 0)
 
     def test_dictionary_favorites_details_and_legacy_schema(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -192,9 +225,10 @@ class QtTests(unittest.TestCase):
             from learning import ReviewWindow
             review = ReviewWindow(dashboard, main.database, main.language_manager,
                                   main.localization_manager, main.theme_manager.colors, "ENG", "TUR")
-            review._reveal_answer()
-            self.assertTrue(review.answered)
-            review._rate("easy")
+            self.assertEqual(len(review.deck), 1)
+            review.flip()
+            self.assertEqual(review.card.side, 1)
+            review._grade("easy")
             self.assertEqual(main.database.review_count("ENG", "TUR"), 1)
             review.close()
             dashboard.close()

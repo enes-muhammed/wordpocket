@@ -13,13 +13,16 @@ import sqlite3
 import threading
 from datetime import datetime, timedelta, timezone
 
-# Stable internal identifiers for learning status.
-STATUS_NEW = "new"
-STATUS_LEARNING = "learning"
-STATUS_REVIEW = "review"
-STATUS_MASTERED = "mastered"
-
-ALL_STATUSES = (STATUS_NEW, STATUS_LEARNING, STATUS_REVIEW, STATUS_MASTERED)
+import srs
+from srs import (
+    ALL_STATUSES,
+    STATUS_IGNORED,
+    STATUS_LEARNING,
+    STATUS_MASTERED,
+    STATUS_NEW,
+    STATUS_REVIEWING,
+    STATUS_TO_LEARN,
+)
 
 # Origins for stored meanings.
 ORIGIN_AUTO = "auto"
@@ -60,6 +63,41 @@ class Database:
         self._ensure_word_columns()
         self._migrate_review_activity()
         self._migrate_added_days()
+        self._migrate_srs_progress()
+
+    def _migrate_srs_progress(self) -> None:
+        """Backfill ``srs_progress`` and canonicalise statuses once.
+
+        The old ``progress`` table (due_at/interval_days/ease/reps/lapses) is
+        carried over into the SM-2 ``srs_progress`` layout, statuses move to the
+        canonical ladder names, and the legacy table is renamed to keep the old
+        rows as a backup. Existing user data is never deleted.
+        """
+        if self._meta_get("srs_progress_v1") == "1":
+            return
+        conn = self._conn()
+        with self._write_lock, conn:
+            conn.execute(
+                "INSERT OR IGNORE INTO srs_progress "
+                "(word_id, ease_factor, interval_days, next_review, last_reviewed, "
+                "review_count, correct_count, updated_at) "
+                "SELECT word_id, ease, "
+                "CAST(MAX(1, CAST(interval_days AS INTEGER)) AS INTEGER), due_at, "
+                "last_review_at, MAX(reps, 0), 0, CURRENT_TIMESTAMP "
+                "FROM progress")
+            conn.execute(
+                "UPDATE words SET status = CASE lower(status) "
+                "WHEN 'new' THEN ? WHEN 'to learn' THEN ? WHEN 'reviewing' THEN ? "
+                "WHEN 'learning' THEN ? WHEN 'mastered' THEN ? WHEN 'ignored' THEN ? "
+                "ELSE status END",
+                (STATUS_NEW, STATUS_TO_LEARN, STATUS_REVIEWING,
+                 STATUS_LEARNING, STATUS_MASTERED, STATUS_IGNORED))
+            tables = {row["name"] for row in
+                      conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if "progress" in tables and "progress_legacy" not in tables:
+                conn.execute("ALTER TABLE progress RENAME TO progress_legacy")
+            conn.execute("INSERT OR REPLACE INTO schema_meta(key,value) "
+                         "VALUES('srs_progress_v1','1')")
 
     def _ensure_word_columns(self) -> None:
         """Add fields introduced after the first SQLite schema without losing rows."""
@@ -278,7 +316,7 @@ class Database:
         self._execute("INSERT OR IGNORE INTO added_days(day) VALUES(?)",
                       (datetime.fromisoformat(now).astimezone().date().isoformat(),))
         self._merge_meanings(word_id, meanings, origin)
-        self._ensure_progress(word_id, now)
+        self._ensure_srs(word_id)
         return word_id, True
 
     def update_word(self, word_id: int, text: str | None = None,
@@ -437,84 +475,150 @@ class Database:
     # Learning progress
     # ------------------------------------------------------------------ #
 
-    def _ensure_progress(self, word_id: int, due_at: str | None = None) -> None:
+    def _ensure_srs(self, word_id: int) -> None:
         self._execute(
-            "INSERT OR IGNORE INTO progress(word_id, due_at, interval_days, ease, reps, lapses) "
-            "VALUES(?, ?, 0, 2.5, 0, 0)",
-            (word_id, due_at or utcnow()),
-        )
+            "INSERT OR IGNORE INTO srs_progress(word_id) VALUES(?)", (word_id,))
 
     def get_progress(self, word_id: int) -> dict:
         row = self._conn().execute(
-            "SELECT due_at, interval_days, ease, reps, lapses, last_review_at "
-            "FROM progress WHERE word_id = ?",
+            "SELECT ease_factor, interval_days, next_review, last_reviewed, "
+            "review_count, correct_count FROM srs_progress WHERE word_id = ?",
             (word_id,),
         ).fetchone()
         return dict(row) if row else {
-            "due_at": None, "interval_days": 0, "ease": 2.5,
-            "reps": 0, "lapses": 0, "last_review_at": None,
+            "ease_factor": 2.5, "interval_days": 0, "next_review": None,
+            "last_reviewed": None, "review_count": 0, "correct_count": 0,
         }
 
+    def get_cards_progress(self, word_ids: list[int]) -> dict:
+        """SM-2 scheduling rows for several words as ``{word_id: row_dict}``."""
+        ids = [int(word_id) for word_id in word_ids]
+        if not ids:
+            return {}
+        rows = {}
+        for start in range(0, len(ids), 500):
+            chunk = ids[start:start + 500]
+            marks = ",".join("?" for _ in chunk)
+            for row in self._conn().execute(
+                    f"SELECT * FROM srs_progress WHERE word_id IN ({marks})", chunk):
+                rows[row["word_id"]] = dict(row)
+        return rows
+
     def update_progress(self, word_id: int, **fields) -> None:
-        allowed = {"due_at", "interval_days", "ease", "reps", "lapses", "last_review_at"}
+        allowed = {"ease_factor", "interval_days", "next_review",
+                   "last_reviewed", "review_count", "correct_count"}
         sets = {k: v for k, v in fields.items() if k in allowed}
         if not sets:
             return
         columns = ", ".join(f"{k} = ?" for k in sets)
         params = list(sets.values()) + [word_id]
-        self._execute(f"UPDATE progress SET {columns} WHERE word_id = ?", tuple(params))
+        self._execute(f"UPDATE srs_progress SET {columns} WHERE word_id = ?", tuple(params))
 
-    def due_words(self, source: str, target: str, now: str, limit: int | None = None) -> list[dict]:
-        query = (
-            "SELECT w.* FROM words w JOIN progress p ON p.word_id = w.id "
-            "WHERE w.source_lang = ? AND w.target_lang = ? "
-            "AND (p.due_at IS NULL OR p.due_at <= ?) "
-            "ORDER BY p.due_at ASC"
-        )
-        params: list = [source, target, now]
+    def review_queue(self, source: str | None, target: str | None, now: str,
+                     limit: int | None = None, new_limit: int | None = None) -> list[dict]:
+        """Words due for flashcard review, most overdue first, new words last.
+
+        A ``source``/``target`` pair restricts the queue to that language
+        combination; passing ``None`` for both draws from every pair (the
+        dashboard's daily review). ``Ignored`` words are excluded — the user
+        opted them out of studying. ``new_limit`` caps how many never-graded
+        words are included.
+        """
+        query = ("SELECT w.* FROM words w LEFT JOIN srs_progress s ON s.word_id = w.id "
+                 "WHERE lower(trim(COALESCE(w.status, ''))) != 'ignored'")
+        params: list = []
+        if source is not None and target is not None:
+            query += " AND w.source_lang = ? AND w.target_lang = ?"
+            params.extend((source, target))
+        query += (" AND (COALESCE(s.review_count, 0) = 0 OR s.next_review IS NULL "
+                  "OR julianday(s.next_review) <= julianday(?)) "
+                  "ORDER BY (COALESCE(s.review_count, 0) = 0) ASC, "
+                  "COALESCE(s.review_count, 0) ASC, s.next_review ASC, "
+                  "w.created_at ASC, w.id ASC")
+        params.append(now)
         if limit:
             query += " LIMIT ?"
             params.append(limit)
         rows = self._conn().execute(query, tuple(params)).fetchall()
-        return [self._word_dict(row) for row in rows]
+        words = [self._word_dict(row) for row in rows]
+        if new_limit is not None:
+            kept, new_seen = [], 0
+            for word in words:
+                if word.get("review_count"):
+                    kept.append(word)
+                elif new_seen < new_limit:
+                    kept.append(word)
+                    new_seen += 1
+            words = kept
+        return words
 
-    def due_count(self, source: str, target: str, now: str) -> int:
+    def due_review_count(self, source: str | None, target: str | None, now: str) -> int:
+        query = ("SELECT COUNT(*) AS c FROM words w "
+                 "LEFT JOIN srs_progress s ON s.word_id = w.id WHERE 1=1")
+        params: list = []
+        if source is not None and target is not None:
+            query += " AND w.source_lang = ? AND w.target_lang = ?"
+            params.extend((source, target))
+        query += (" AND lower(trim(COALESCE(w.status, ''))) != 'ignored' "
+                  "AND COALESCE(s.review_count, 0) > 0 "
+                  "AND (s.next_review IS NULL OR julianday(s.next_review) <= julianday(?))")
+        params.append(now)
+        return self._conn().execute(query, tuple(params)).fetchone()["c"]
+
+    def candidate_count(self, source: str, target: str) -> int:
+        """Studiable words in the pair that are due or never graded."""
         row = self._conn().execute(
-            "SELECT COUNT(*) AS c FROM words w JOIN progress p ON p.word_id = w.id "
+            "SELECT COUNT(*) AS c FROM words w LEFT JOIN srs_progress s ON s.word_id = w.id "
             "WHERE w.source_lang = ? AND w.target_lang = ? "
-            "AND (p.due_at IS NULL OR p.due_at <= ?)",
-            (source, target, now),
+            "AND lower(trim(COALESCE(w.status, ''))) != 'ignored' "
+            "AND COALESCE(s.review_count, 0) = 0",
+            (source, target),
         ).fetchone()
         return row["c"]
 
-    def review_queue(self, cutoff: str, source=None, target=None) -> list[dict]:
-        query = ("SELECT w.* FROM words w JOIN progress p ON p.word_id=w.id "
-                 "WHERE (p.due_at IS NULL OR julianday(p.due_at)<=julianday(?))")
-        params = [cutoff]
-        if source is not None and target is not None:
-            query += " AND w.source_lang=? AND w.target_lang=?"
-            params.extend((source, target))
-        query += " ORDER BY p.due_at, w.id"
-        return [self._word_dict(row) for row in self._conn().execute(query, params).fetchall()]
+    def record_grade(self, word_id: int, state: dict, status: str, reviewed_at: str,
+                     grade: str | None = None, touch_reviewed: bool = True) -> None:
+        """Persist a card's SM-2 schedule, its status and the review event.
 
-    def record_review(self, word_id, rating, previous_due, outcome, reviewed_at) -> None:
-        """Persist the schedule and its history together."""
+        ``state`` is the dict from :mod:`srs` (apply_grade / regrade / lapse).
+        ``grade`` is the easy/good/hard the user picked, logged to ``reviews``
+        so the dashboard can count reviews and accuracy. ``touch_reviewed`` is
+        False for a lapse, which reschedules a word without it having been
+        answered.
+        """
         conn = self._conn()
         with self._write_lock, conn:
+            before = conn.execute(
+                "SELECT next_review FROM srs_progress WHERE word_id = ?", (word_id,)
+            ).fetchone()
             conn.execute(
-                "UPDATE progress SET due_at=?, interval_days=?, ease=?, reps=?, lapses=?, "
-                "last_review_at=? WHERE word_id=?",
-                (outcome.due_at, outcome.interval_days, outcome.ease, outcome.reps,
-                 outcome.lapses, reviewed_at, word_id))
+                "INSERT INTO srs_progress(word_id, ease_factor, interval_days, next_review, "
+                "last_reviewed, review_count, correct_count, updated_at) "
+                "VALUES(?, ?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(word_id) DO UPDATE SET "
+                "ease_factor = excluded.ease_factor, interval_days = excluded.interval_days, "
+                "next_review = excluded.next_review, "
+                "last_reviewed = CASE WHEN ? THEN excluded.last_reviewed "
+                "ELSE srs_progress.last_reviewed END, "
+                "review_count = excluded.review_count, correct_count = excluded.correct_count, "
+                "updated_at = excluded.updated_at",
+                (word_id, state["ease_factor"], state["interval_days"], state["next_review"],
+                 reviewed_at if touch_reviewed else None, state["review_count"],
+                 state["correct_count"], reviewed_at, 1 if touch_reviewed else 0))
             conn.execute("UPDATE words SET status=?, updated_at=? WHERE id=?",
-                         (outcome.status, reviewed_at, word_id))
-            conn.execute(
-                "INSERT INTO reviews(word_id,reviewed_at,rating,previous_due,new_due,interval_days,ease,reps) "
-                "VALUES(?,?,?,?,?,?,?,?)",
-                (word_id, reviewed_at, rating, previous_due, outcome.due_at,
-                 outcome.interval_days, outcome.ease, outcome.reps))
+                         (status, reviewed_at, word_id))
+            if touch_reviewed:
+                conn.execute(
+                    "INSERT INTO reviews(word_id, reviewed_at, rating, previous_due, new_due, "
+                    "interval_days, ease, reps) VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
+                    (word_id, reviewed_at, grade or "",
+                     before["next_review"] if before else None, state["next_review"],
+                     state["interval_days"], state["ease_factor"], state["review_count"]))
             pending = conn.execute(
-                "SELECT 1 FROM progress WHERE due_at IS NULL OR julianday(due_at)<julianday(?) LIMIT 1",
+                "SELECT 1 FROM words w LEFT JOIN srs_progress s ON s.word_id = w.id "
+                "WHERE lower(trim(COALESCE(w.status, ''))) != 'ignored' "
+                "AND (COALESCE(s.review_count, 0) = 0 OR s.next_review IS NULL "
+                "OR julianday(s.next_review) < julianday(?)) LIMIT 1",
                 (local_day_bounds()[1],)).fetchone()
             if not pending:
                 day = datetime.fromisoformat(reviewed_at).astimezone().date().isoformat()
@@ -530,16 +634,23 @@ class Database:
                       "AND (? IS NULL OR julianday(created_at)>=julianday(?))", (end, start, start))
         reviews = count("SELECT COUNT(*) FROM reviews WHERE julianday(reviewed_at)<julianday(?) "
                         "AND (? IS NULL OR julianday(reviewed_at)>=julianday(?))", (end, start, start))
-        successful = count("SELECT COUNT(*) FROM reviews WHERE rating IN ('easy','remembered','hard') "
+        successful = count("SELECT COUNT(*) FROM reviews WHERE rating IN ('easy','good') "
                            "AND julianday(reviewed_at)<julianday(?) "
                            "AND (? IS NULL OR julianday(reviewed_at)>=julianday(?))", (end, start, start))
-        due = count("SELECT COUNT(*) FROM progress WHERE due_at IS NULL OR julianday(due_at)<julianday(?)",
+        due = count("SELECT COUNT(*) FROM words w LEFT JOIN srs_progress s ON s.word_id=w.id "
+                    "WHERE lower(trim(COALESCE(w.status, ''))) != 'ignored' "
+                    "AND (COALESCE(s.review_count, 0) = 0 OR s.next_review IS NULL "
+                    "OR julianday(s.next_review)<julianday(?))",
                     (today_end,))
-        ready = count("SELECT COUNT(*) FROM progress WHERE due_at IS NULL OR julianday(due_at)<=julianday(?)",
+        ready = count("SELECT COUNT(*) FROM words w LEFT JOIN srs_progress s ON s.word_id=w.id "
+                      "WHERE lower(trim(COALESCE(w.status, ''))) != 'ignored' "
+                      "AND (COALESCE(s.review_count, 0) = 0 OR s.next_review IS NULL "
+                      "OR julianday(s.next_review)<=julianday(?))",
                       (now,))
-        done = count("SELECT COUNT(DISTINCT r.word_id) FROM reviews r JOIN progress p ON p.word_id=r.word_id "
+        done = count("SELECT COUNT(DISTINCT r.word_id) FROM reviews r "
+                     "JOIN srs_progress p ON p.word_id=r.word_id "
                      "WHERE julianday(r.reviewed_at)>=julianday(?) AND julianday(r.reviewed_at)<julianday(?) "
-                     "AND julianday(p.due_at)>=julianday(?)", (today_start, today_end, today_end))
+                     "AND julianday(p.next_review)>=julianday(?)", (today_start, today_end, today_end))
         active = {r[0] for r in conn.execute(
             "SELECT day FROM added_days UNION SELECT day FROM completed_days")}
         day = datetime.fromisoformat(now).astimezone().date()
@@ -583,7 +694,7 @@ class Database:
 
     def stats(self, source: str, target: str, now: str) -> dict:
         total = self.count_words(source, target)
-        due = self.due_count(source, target, now)
+        due = self.due_review_count(source, target, now) + self.candidate_count(source, target)
         rows = self._conn().execute(
             "SELECT status, COUNT(*) AS c FROM words "
             "WHERE source_lang = ? AND target_lang = ? GROUP BY status",
@@ -594,7 +705,7 @@ class Database:
         good = self._conn().execute(
             "SELECT COUNT(*) AS c FROM reviews r JOIN words w ON w.id = r.word_id "
             "WHERE w.source_lang = ? AND w.target_lang = ? "
-            "AND r.rating IN ('remembered', 'easy')",
+            "AND r.rating IN ('easy', 'good')",
             (source, target),
         ).fetchone()["c"]
         accuracy = (good / reviews * 100) if reviews else 0.0
@@ -604,8 +715,8 @@ class Database:
             "reviews": reviews,
             "accuracy": accuracy,
             "mastered": by_status.get(STATUS_MASTERED, 0),
-            "learning": by_status.get(STATUS_LEARNING, 0) + by_status.get(STATUS_NEW, 0),
-            "review": by_status.get(STATUS_REVIEW, 0),
+            "learning": by_status.get(STATUS_LEARNING, 0) + by_status.get(STATUS_TO_LEARN, 0),
+            "review": by_status.get(STATUS_REVIEWING, 0),
         }
 
     # ------------------------------------------------------------------ #
@@ -692,6 +803,18 @@ CREATE TABLE IF NOT EXISTS progress (
     lapses         INTEGER NOT NULL DEFAULT 0,
     last_review_at TEXT
 );
+
+CREATE TABLE IF NOT EXISTS srs_progress (
+    word_id        INTEGER PRIMARY KEY REFERENCES words(id) ON DELETE CASCADE,
+    ease_factor    REAL NOT NULL DEFAULT 2.5,
+    interval_days  INTEGER NOT NULL DEFAULT 0,
+    next_review    TEXT,
+    last_reviewed  TEXT,
+    review_count   INTEGER NOT NULL DEFAULT 0,
+    correct_count  INTEGER NOT NULL DEFAULT 0,
+    updated_at     TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_srs_next_review ON srs_progress(next_review);
 
 CREATE TABLE IF NOT EXISTS reviews (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,

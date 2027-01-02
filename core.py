@@ -375,6 +375,32 @@ _LIGHT_COLORS = {
     "accent_soft": "#EAF0FF",
 }
 
+def _status_ramp(dark: bool) -> dict:
+    """Ordered familiarity ramp: blue -> violet -> amber -> green.
+
+    The four ladder rungs (New, Reviewing, Learning, Mastered) form an ordered
+    scale, so each gets its own hue. "To Learn" and "Ignored" sit off the
+    ladder and take hues clear of the ramp. ``ink`` is the pill text colour and
+    ``fill`` is the alpha (0-255) of ``ink`` used as the pill background.
+    """
+    ramp = {
+        "new":       {"ink": "#7aa3ea", "fill": 30},
+        "reviewing": {"ink": "#9b7fd4", "fill": 34},
+        "learning":  {"ink": "#d9a441", "fill": 32},
+        "mastered":  {"ink": "#54b06e", "fill": 32},
+        "to learn":  {"ink": "#c2887f", "fill": 30},
+        "ignored":   {"ink": "#8b98a5", "fill": 22},
+    } if dark else {
+        "new":       {"ink": "#3f5378", "fill": 26},
+        "reviewing": {"ink": "#6b46b0", "fill": 26},
+        "learning":  {"ink": "#8a6414", "fill": 30},
+        "mastered":  {"ink": "#256b3f", "fill": 26},
+        "to learn":  {"ink": "#a15f56", "fill": 26},
+        "ignored":   {"ink": "#7b8894", "fill": 22},
+    }
+    return ramp
+
+
 def _neutral_palette(dark: bool) -> dict:
     """Shared slate and blue tokens for both desktop themes."""
     base = dict(_DARK_COLORS if dark else _LIGHT_COLORS)
@@ -415,6 +441,16 @@ def _neutral_palette(dark: bool) -> dict:
         rating_warning_text="#f3ce91" if dark else "#80571c",
         rating_success_bg="#293e39" if dark else "#e2f3ea",
         rating_success_text="#a3dec1" if dark else "#286345",
+        # Four-level grading: Again / Hard / Good / Easy.
+        rating_again_bg="#432d38" if dark else "#fbe9ec",
+        rating_again_text="#ffb7c1" if dark else "#98394c",
+        rating_hard_bg="#40382d" if dark else "#fff1d9",
+        rating_hard_text="#f3ce91" if dark else "#80571c",
+        rating_good_bg="#26355c" if dark else "#e6edff",
+        rating_good_text="#9db6ff" if dark else "#33529e",
+        rating_easy_bg="#293e39" if dark else "#e2f3ea",
+        rating_easy_text="#a3dec1" if dark else "#286345",
+        status_ramp=_status_ramp(dark),
     )
     return base
 

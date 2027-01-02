@@ -38,10 +38,12 @@ from PySide6.QtWidgets import (
 
 from database import (
     ORIGIN_USER,
+    STATUS_IGNORED,
     STATUS_LEARNING,
     STATUS_MASTERED,
     STATUS_NEW,
-    STATUS_REVIEW,
+    STATUS_REVIEWING,
+    STATUS_TO_LEARN,
 )
 from learning import format_due
 from ui_components import (
@@ -57,9 +59,11 @@ from ui_components import (
 
 STATUS_KEYS = {
     STATUS_NEW: "STATUS_NEW",
+    STATUS_TO_LEARN: "STATUS_TO_LEARN",
+    STATUS_REVIEWING: "STATUS_REVIEWING",
     STATUS_LEARNING: "STATUS_LEARNING",
-    STATUS_REVIEW: "STATUS_REVIEW",
     STATUS_MASTERED: "STATUS_MASTERED",
+    STATUS_IGNORED: "STATUS_IGNORED",
 }
 
 
@@ -547,7 +551,7 @@ class DictionaryWindow(QWidget):
         for row, word in enumerate(words):
             meanings = ", ".join(m["text"] for m in word.get("meanings", []))
             status_key = STATUS_KEYS.get(word.get("status", STATUS_NEW), "STATUS_NEW")
-            due_text = format_due(word.get("due_at"), self.loc)
+            due_text = format_due(word.get("next_review"), self.loc)
 
             cells = [("★ " if word.get("favorite") else "") + word["text"], meanings,
                      self.loc.get(status_key), due_text,

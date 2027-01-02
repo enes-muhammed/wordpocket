@@ -445,6 +445,12 @@ class DictionaryApp(QWidget):
         self.word_entry.setStyleSheet(self._input_style("input_border"))
         self.word_entry.textChanged.connect(self.on_text_changed)
         self.word_entry.returnPressed.connect(self.translate_word)
+        self.source_speak_action = self.word_entry.addAction(
+            QIcon(self.path_manager.icon_path("sound.svg")), QLineEdit.TrailingPosition)
+        self.source_speak_action.setToolTip("Kaynak metni seslendir")
+        self.source_speak_action.triggered.connect(
+            lambda: self._speak_entry(self.word_entry, self.current_source_lang,
+                                      self.source_speak_action))
 
         self.source_lang_button = self._create_language_button(self.current_source_lang, True)
         source_row.addWidget(self.source_lang_button, 0)
@@ -460,6 +466,12 @@ class DictionaryApp(QWidget):
             self.localization_manager.get("TRANSLATION_PLACEHOLDER")
         )
         self.translation_entry.setStyleSheet(self._input_style("translation_border"))
+        self.target_speak_action = self.translation_entry.addAction(
+            QIcon(self.path_manager.icon_path("sound.svg")), QLineEdit.TrailingPosition)
+        self.target_speak_action.setToolTip("Çeviriyi seslendir")
+        self.target_speak_action.triggered.connect(
+            lambda: self._speak_entry(self.translation_entry, self.current_target_lang,
+                                      self.target_speak_action))
 
         self.target_lang_button = self._create_language_button(self.current_target_lang, False)
         translation_row.addWidget(self.target_lang_button, 0)
@@ -504,6 +516,39 @@ class DictionaryApp(QWidget):
         main_layout.addLayout(source_row)
         main_layout.addLayout(translation_row)
         main_layout.addLayout(button_row)
+
+    def _speak_entry(self, entry: QLineEdit, language: str, action) -> None:
+        text = entry.text().strip()
+        if not text:
+            return
+        from services import audio_queue
+        queue = audio_queue(self.settings_manager)
+        if getattr(self, "_speech_action", None):
+            self._speech_action.setEnabled(True)
+        self._speech_action = action
+        action.setEnabled(False)
+        queue.replace([(text, language)])
+        queue.play()
+        if queue.state != "playing":
+            action.setEnabled(True)
+            self._speech_action = None
+        elif not getattr(self, "_speech_signals_connected", False):
+            queue.changed.connect(self._speech_state_changed)
+            queue.error.connect(self._speech_failed)
+            self._speech_signals_connected = True
+
+    def _speech_state_changed(self) -> None:
+        if getattr(self, "_speech_action", None) and self.app_audio_state() != "playing":
+            self._speech_action.setEnabled(True)
+            self._speech_action = None
+
+    def _speech_failed(self, _message: str) -> None:
+        self._speech_state_changed()
+
+    @staticmethod
+    def app_audio_state() -> str:
+        from services import audio_queue
+        return audio_queue.__globals__["QApplication"].instance().wordpocket_audio.state
 
     def _refresh_ai_icon(self) -> None:
         for name in ("ai.svg", "ai.png"):
